@@ -99,9 +99,10 @@ HWY_INLINE void YCbCrToRGB_SIMD(DF df, V y, V cb, V cr, V* r, V* g, V* b) {
 
 template <class DF, class V>
 HWY_INLINE V TempLuma_SIMD(DF df, V r, V g, V b) {
-  const auto kR = Set(df, 0.299f);
-  const auto kG = Set(df, 0.587f);
-  const auto kB = Set(df, 0.114f);
+  // True linear sRGB / BT.709 luminance weights.
+  const auto kR = Set(df, 0.2126f);
+  const auto kG = Set(df, 0.7152f);
+  const auto kB = Set(df, 0.0722f);
   return MulAdd(kR, r, MulAdd(kG, g, Mul(kB, b)));
 }
 
@@ -333,14 +334,16 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
   const auto vmin = Set(d, 0.0f);
   const auto vmax = Set(d, 255.0f);
   float prev_diff_y_sum = 1e30f;
-  const float diff_y_threshold = 3.0f * high_size;
+  const float diff_y_threshold = 0.5f * high_size;
+  constexpr int kMaxIters = 6;
 
   // Fused iterative refinement: tent upsample, Y update, 2x2 linear RGB box
   // downsample, and chroma update all execute in one register-resident pass
   // per chroma row with zero interleave/deinterleave shuffles.
-  for (int iter = 0; iter < 4; ++iter) {
+  for (int iter = 0; iter < kMaxIters; ++iter) {
     auto acc_y = Zero(d);
     auto max_ey = Zero(d);
+    const bool update_chroma = (iter + 1 < kMaxIters);
 
     for (size_t y = 0; y < actual_down_height; ++y) {
       cb_cur->PadRow(y, down_width, 1);
@@ -395,29 +398,35 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
                          &acc_y, &max_ey, &sum_r, &sum_g, &sum_b);
         }
 
-        const auto avg_r = LinearToGamma_SIMD(d, Mul(sum_r, quarter));
-        const auto avg_g = LinearToGamma_SIMD(d, Mul(sum_g, quarter));
-        const auto avg_b = LinearToGamma_SIMD(d, Mul(sum_b, quarter));
+        if (update_chroma) {
+          const auto avg_r = LinearToGamma_SIMD(d, Mul(sum_r, quarter));
+          const auto avg_g = LinearToGamma_SIMD(d, Mul(sum_g, quarter));
+          const auto avg_b = LinearToGamma_SIMD(d, Mul(sum_b, quarter));
 
-        Vec<D> dcb, dcr;
-        RGBToCbCr_SIMD(d, avg_r, avg_g, avg_b, &dcb, &dcr);
+          Vec<D> dcb, dcr;
+          RGBToCbCr_SIMD(d, avg_r, avg_g, avg_b, &dcb, &dcr);
 
-        const auto bcb = Load(d, cb_c + x);
-        const auto bcr = Load(d, cr_c + x);
-        Store(Add(bcb, Sub(Load(d, tcb + x), dcb)), d, ncb + x);
-        Store(Add(bcr, Sub(Load(d, tcr + x), dcr)), d, ncr + x);
+          const auto bcb = Load(d, cb_c + x);
+          const auto bcr = Load(d, cr_c + x);
+          const auto new_cb =
+              Min(Max(Add(bcb, Sub(Load(d, tcb + x), dcb)), vmin), vmax);
+          const auto new_cr =
+              Min(Max(Add(bcr, Sub(Load(d, tcr + x), dcr)), vmin), vmax);
+          Store(new_cb, d, ncb + x);
+          Store(new_cr, d, ncr + x);
+        }
       }
     }
 
-    std::swap(cb_cur, cb_next);
-    std::swap(cr_cur, cr_next);
-
     const float diff_y_sum = ReduceSum(d, acc_y);
-    if ((iter == 0 && ReduceMax(d, max_ey) < 1.0f) ||
+    const float max_y_err = ReduceMax(d, max_ey);
+    if (!update_chroma || max_y_err < 1.0f ||
         (iter > 0 &&
          (diff_y_sum < diff_y_threshold || diff_y_sum > prev_diff_y_sum))) {
       break;
     }
+    std::swap(cb_cur, cb_next);
+    std::swap(cr_cur, cr_next);
     prev_diff_y_sum = diff_y_sum;
   }
 

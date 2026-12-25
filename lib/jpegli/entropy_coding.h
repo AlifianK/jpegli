@@ -24,6 +24,8 @@ void CopyHuffmanTables(j_compress_ptr cinfo);
 
 void OptimizeHuffmanCodes(j_compress_ptr cinfo);
 
+void OptimizeProgressiveScanScript(j_compress_ptr cinfo);
+
 void OptimizeHuffmanCodesDirect(j_compress_ptr cinfo);
 
 void InitEntropyCoder(j_compress_ptr cinfo);

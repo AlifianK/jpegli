@@ -501,7 +501,32 @@ void AllocateBuffers(j_compress_ptr cinfo) {
           /*pre_zero=*/FALSE, xsize_blocks, ysize_blocks, comp->v_samp_factor);
     }
   }
-  if (m->use_adaptive_quantization) {
+  const bool active_trellis =
+      m->use_trellis && m->psnr_target == 0 &&
+      (FROM_JPEGLI_BOOL(cinfo->optimize_coding) ||
+       FROM_JPEGLI_BOOL(cinfo->progressive_mode));
+  const bool need_aq = m->use_adaptive_quantization && !active_trellis;
+  memset(m->dc_trellis_floats, 0, sizeof(m->dc_trellis_floats));
+  m->dc_trellis_prev = nullptr;
+  m->dc_trellis_cands = nullptr;
+  if (active_trellis && !IsStreamingSupported(cinfo) &&
+      cinfo->restart_interval == 0 && cinfo->restart_in_rows == 0) {
+    size_t max_w = 0;
+    for (int c = 0; c < cinfo->num_components; ++c) {
+      const jpeg_component_info* comp = &cinfo->comp_info[c];
+      const size_t n =
+          static_cast<size_t>(comp->v_samp_factor) * comp->width_in_blocks;
+      if (n > 0) {
+        m->dc_trellis_floats[c] = Allocate<float>(cinfo, n, JPOOL_IMAGE);
+      }
+      if (comp->width_in_blocks > max_w) max_w = comp->width_in_blocks;
+    }
+    if (max_w > 0) {
+      m->dc_trellis_prev = Allocate<int8_t>(cinfo, max_w * 3, JPOOL_IMAGE);
+      m->dc_trellis_cands = Allocate<int16_t>(cinfo, max_w * 3, JPOOL_IMAGE);
+    }
+  }
+  if (need_aq) {
     int y_channel = cinfo->jpeg_color_space == JCS_RGB ? 1 : 0;
     jpeg_component_info* y_comp = &cinfo->comp_info[y_channel];
     const size_t xsize_blocks = y_comp->width_in_blocks;
@@ -669,7 +694,13 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
       DownsampleInputBuffer(cinfo);
     }
   }
-  ComputeAdaptiveQuantField(cinfo);
+  const bool active_trellis =
+      cinfo->master->use_trellis && cinfo->master->psnr_target == 0 &&
+      (FROM_JPEGLI_BOOL(cinfo->optimize_coding) ||
+       FROM_JPEGLI_BOOL(cinfo->progressive_mode));
+  if (cinfo->master->use_adaptive_quantization && !active_trellis) {
+    ComputeAdaptiveQuantField(cinfo);
+  }
   if (IsStreamingSupported(cinfo)) {
     if (cinfo->optimize_coding) {
       ComputeTokensForiMCURow(cinfo);
@@ -764,6 +795,7 @@ void jpegli_CreateCompress(j_compress_ptr cinfo, int version,
   cinfo->master->use_std_tables = false;
   cinfo->master->use_adaptive_quantization = true;
   cinfo->master->use_sharpyuv = false;
+  cinfo->master->use_trellis = true;
   cinfo->master->progressive_level = jpegli::kDefaultProgressiveLevel;
   cinfo->master->data_type = JPEGLI_TYPE_UINT8;
   cinfo->master->endianness = JPEGLI_NATIVE_ENDIAN;
@@ -1001,6 +1033,11 @@ void jpegli_enable_adaptive_quantization(j_compress_ptr cinfo, boolean value) {
 void jpegli_set_sharp_yuv(j_compress_ptr cinfo, boolean enable) {
   CheckState(cinfo, jpegli::kEncStart);
   cinfo->master->use_sharpyuv = FROM_JPEGLI_BOOL(enable);
+}
+
+void jpegli_set_trellis(j_compress_ptr cinfo, boolean enable) {
+  CheckState(cinfo, jpegli::kEncStart);
+  cinfo->master->use_trellis = FROM_JPEGLI_BOOL(enable);
 }
 
 void jpegli_simple_progression(j_compress_ptr cinfo) {
@@ -1386,6 +1423,7 @@ void jpegli_finish_compress(j_compress_ptr cinfo) {
     if (tokens_done) {
       jpegli::OptimizeHuffmanCodes(cinfo);
     } else {
+      jpegli::OptimizeProgressiveScanScript(cinfo);
       jpegli::OptimizeHuffmanCodesDirect(cinfo);
     }
     jpegli::InitEntropyCoder(cinfo);

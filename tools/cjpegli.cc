@@ -91,6 +91,11 @@ struct Args {
         &settings.use_adaptive_quantization, &SetBooleanFalse, 1);
 
     cmdline->AddOptionFlag(
+        '\0', "notrellis",
+        "Disable rate-distortion optimal AC and DC trellis quantization.",
+        &settings.use_trellis, &SetBooleanFalse, 1);
+
+    cmdline->AddOptionFlag(
         '\0', "fixed_code",
         "Disable Huffman code optimization. Must be used together with -p 0.",
         &settings.optimize_coding, &SetBooleanFalse, 1);

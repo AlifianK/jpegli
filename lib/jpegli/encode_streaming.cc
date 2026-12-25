@@ -119,7 +119,11 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
   int32_t* symbols = m->block_tmp + DCTSIZE2;
   int32_t* nonzero_idx = m->block_tmp + 3 * DCTSIZE2;
   coeff_t* JPEGLI_RESTRICT last_dc_coeff = m->last_dc_coeff;
-  bool adaptive_quant = m->use_adaptive_quantization && m->psnr_target == 0;
+  const bool use_trellis =
+      m->use_trellis && m->psnr_target == 0 &&
+      (kMode == kStreamingModeCoefficients || kMode == kStreamingModeTokens);
+  bool adaptive_quant =
+      m->use_adaptive_quantization && m->psnr_target == 0 && !use_trellis;
   JBLOCKARRAY blocks[kMaxComponents];
   if (kMode == kStreamingModeCoefficients) {
     for (int c = 0; c < cinfo->num_components; ++c) {
@@ -160,6 +164,30 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
   HuffmanCodeTable* dc_code = nullptr;
   HuffmanCodeTable* ac_code = nullptr;
   const size_t qf_stride = m->quant_field.stride();
+  static constexpr float kTrellisLambda = 0.05f;
+  static float lam_ac_bits[2][256];
+  static float lam_dc_bits[2][16];
+  static const bool lam_tables_init = []() {
+    for (int t = 0; t < 2; ++t) {
+      for (int s = 0; s < 256; ++s) {
+        lam_ac_bits[t][s] = kTrellisLambda * kTrellisACBits[t][s];
+      }
+      for (int nb = 0; nb < 16; ++nb) {
+        lam_dc_bits[t][nb] = kTrellisLambda * kTrellisDCBits[t][nb];
+      }
+    }
+    return true;
+  }();
+  (void)lam_tables_init;
+  const bool do_dc_trellis =
+      (kMode == kStreamingModeCoefficients && use_trellis &&
+       m->dc_trellis_prev != nullptr);
+  int16_t init_dc_coeff[kMaxComponents];
+  if (do_dc_trellis) {
+    for (int c = 0; c < cinfo->num_components; ++c) {
+      init_dc_coeff[c] = last_dc_coeff[c];
+    }
+  }
   for (int mcu_x = 0; mcu_x < xsize_mcus; ++mcu_x) {
     for (int c = 0; c < cinfo->num_components; ++c) {
       jpeg_component_info* comp = &cinfo->comp_info[c];
@@ -193,15 +221,37 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
           const float* pixels = imcu_start[c] + (iy * stride + bx) * DCTSIZE;
           if (kMode == kStreamingModeCoefficients) {
             JCOEF* cblock = &blocks[c][iy][bx][0];
-            last_dc_coeff[c] = ComputeCoefficientBlockZigZag16(
-                pixels, stride, qmc, last_dc_coeff[c], aq_strength,
-                zero_bias_offset, zero_bias_mul, m->dct_buffer, block, cblock);
+            if (use_trellis) {
+              const int ac_tbl = (c == 0 || (m->xyb_mode && c == 1)) ? 0 : 1;
+              float dc_f = 0.0f;
+              last_dc_coeff[c] = ComputeCoefficientBlockTrellisZigZag16(
+                  pixels, stride, qmc, last_dc_coeff[c], zero_bias_offset,
+                  zero_bias_mul, lam_ac_bits[ac_tbl], kTrellisLambda,
+                  m->dct_buffer, cblock, do_dc_trellis ? &dc_f : nullptr);
+              if (do_dc_trellis) {
+                m->dc_trellis_floats[c][iy * comp->width_in_blocks + bx] = dc_f;
+              }
+            } else {
+              last_dc_coeff[c] = ComputeCoefficientBlockZigZag16(
+                  pixels, stride, qmc, last_dc_coeff[c], aq_strength,
+                  zero_bias_offset, zero_bias_mul, m->dct_buffer, block,
+                  cblock);
+            }
           } else if (kMode == kStreamingModeTokens) {
             HWY_ALIGN int16_t zz_block[DCTSIZE2];
-            int16_t new_dc = ComputeCoefficientBlockZigZag16(
-                pixels, stride, qmc, last_dc_coeff[c], aq_strength,
-                zero_bias_offset, zero_bias_mul, m->dct_buffer, block,
-                zz_block);
+            int16_t new_dc;
+            if (use_trellis) {
+              const int ac_tbl = (c == 0 || (m->xyb_mode && c == 1)) ? 0 : 1;
+              new_dc = ComputeCoefficientBlockTrellisZigZag16(
+                  pixels, stride, qmc, last_dc_coeff[c], zero_bias_offset,
+                  zero_bias_mul, lam_ac_bits[ac_tbl], kTrellisLambda,
+                  m->dct_buffer, zz_block, nullptr);
+            } else {
+              new_dc = ComputeCoefficientBlockZigZag16(
+                  pixels, stride, qmc, last_dc_coeff[c], aq_strength,
+                  zero_bias_offset, zero_bias_mul, m->dct_buffer, block,
+                  zz_block);
+            }
             ComputeTokensForBlock<int16_t, true>(zz_block, last_dc_coeff[c], c,
                                                  c + 4, &m->next_token);
             last_dc_coeff[c] = new_dc;
@@ -222,6 +272,74 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
           }
         }
       }
+    }
+  }
+  if (do_dc_trellis) {
+    // 1D Viterbi DC trellis per component row (3 states: round-1, round, round+1).
+    int8_t* prev_state = m->dc_trellis_prev;
+    int16_t* cand_vals = m->dc_trellis_cands;
+    for (int c = 0; c < cinfo->num_components; ++c) {
+      const jpeg_component_info* comp = &cinfo->comp_info[c];
+      const int dc_tbl = (c == 0 || (m->xyb_mode && c == 1)) ? 0 : 1;
+      const float* lam_dc = lam_dc_bits[dc_tbl];
+      const size_t w = comp->width_in_blocks;
+      if (w == 0) continue;
+      int16_t row_last_dc = init_dc_coeff[c];
+      for (int iy = 0; iy < comp->v_samp_factor; ++iy) {
+        const size_t by = mcu_y * comp->v_samp_factor + iy;
+        if (by >= comp->height_in_blocks) break;
+        const float* row_dc = &m->dc_trellis_floats[c][iy * w];
+        float dp_prev_cost[3];
+        int16_t prev_vals[3] = {row_last_dc, row_last_dc, row_last_dc};
+        for (size_t bx = 0; bx < w; ++bx) {
+          const float xf = row_dc[bx];
+          int c0 = static_cast<int>(std::round(xf));
+          if (c0 > 32766) c0 = 32766;
+          if (c0 < -32766) c0 = -32766;
+          int16_t cur_vals[3] = {static_cast<int16_t>(c0 - 1),
+                                 static_cast<int16_t>(c0),
+                                 static_cast<int16_t>(c0 + 1)};
+          float dp_cur_cost[3];
+          for (int s = 0; s < 3; ++s) {
+            cand_vals[bx * 3 + s] = cur_vals[s];
+            const float err = xf - static_cast<float>(cur_vals[s]);
+            const float d = err * err;
+            float best = 1e30f;
+            int best_p = 0;
+            const int nprev = (bx == 0) ? 1 : 3;
+            for (int p = 0; p < nprev; ++p) {
+              int diff = static_cast<int>(cur_vals[s]) - prev_vals[p];
+              if (diff < 0) diff = -diff;
+              int nb = diff == 0
+                           ? 0
+                           : std::min(15, static_cast<int>(
+                                              FloorLog2Nonzero<uint32_t>(diff) +
+                                              1));
+              float cost = (bx == 0 ? 0.0f : dp_prev_cost[p]) + d + lam_dc[nb];
+              if (cost < best) {
+                best = cost;
+                best_p = p;
+              }
+            }
+            dp_cur_cost[s] = best;
+            prev_state[bx * 3 + s] = static_cast<int8_t>(best_p);
+          }
+          for (int s = 0; s < 3; ++s) {
+            dp_prev_cost[s] = dp_cur_cost[s];
+            prev_vals[s] = cur_vals[s];
+          }
+        }
+        int best_s = 0;
+        if (dp_prev_cost[1] < dp_prev_cost[best_s]) best_s = 1;
+        if (dp_prev_cost[2] < dp_prev_cost[best_s]) best_s = 2;
+        row_last_dc = cand_vals[(w - 1) * 3 + best_s];
+        int s = best_s;
+        for (size_t bx = w; bx-- > 0;) {
+          blocks[c][iy][bx][0] = cand_vals[bx * 3 + s];
+          s = prev_state[bx * 3 + s];
+        }
+      }
+      last_dc_coeff[c] = row_last_dc;
     }
   }
   if (kMode == kStreamingModeTokens) {

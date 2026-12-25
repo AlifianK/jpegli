@@ -488,16 +488,13 @@ void TokenizeACRefinementScanSIMD(j_compress_ptr cinfo, int scan_index,
 // ============================================================================
 
 template <int kAlMode>
-void CollectACProgressiveHistImpl(j_compress_ptr cinfo, int scan_index,
-                                  uint64_t* JPEGLI_RESTRICT histo) {
+void CollectACProgressiveHistParamsImpl(j_compress_ptr cinfo, int comp_idx,
+                                        int Ss, int Se, int Al,
+                                        size_t restart_interval,
+                                        JDIMENSION row_step,
+                                        uint64_t* JPEGLI_RESTRICT histo) {
   jpeg_comp_master* m = cinfo->master;
-  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
-  const int comp_idx = scan_info->component_index[0];
   const jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
-  const int Al = scan_info->Al;
-  const int Ss = scan_info->Ss;
-  const int Se = scan_info->Se;
-  const size_t restart_interval = m->scan_token_info[scan_index].restart_interval;
   int restarts_to_go = restart_interval;
   int eob_run = 0;
   const auto emit_eob_run = [&]() {
@@ -508,7 +505,7 @@ void CollectACProgressiveHistImpl(j_compress_ptr cinfo, int scan_index,
   const uint64_t range_mask =
       ((~uint64_t{0}) >> (63 - Se)) & ((~uint64_t{0}) << Ss);
   const bool short_band = (Se - Ss < 4);
-  for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+  for (JDIMENSION by = 0; by < comp->height_in_blocks; by += row_step) {
     JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
         reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx], by,
         1, FALSE);
@@ -585,32 +582,43 @@ void CollectACProgressiveHistImpl(j_compress_ptr cinfo, int scan_index,
   if (eob_run > 0) emit_eob_run();
 }
 
-void CollectACProgressiveHistSIMD(j_compress_ptr cinfo, int scan_index,
-                                  uint64_t* histo) {
-  const int Al = cinfo->scan_info[scan_index].Al;
+void CollectACProgressiveHistParamsSIMD(j_compress_ptr cinfo, int comp_idx,
+                                        int Ss, int Se, int Al,
+                                        size_t restart_interval,
+                                        JDIMENSION row_step, uint64_t* histo) {
   if (Al == 0) {
-    CollectACProgressiveHistImpl<0>(cinfo, scan_index, histo);
+    CollectACProgressiveHistParamsImpl<0>(cinfo, comp_idx, Ss, Se, Al,
+                                          restart_interval, row_step, histo);
   } else if (Al <= 14) {
-    CollectACProgressiveHistImpl<1>(cinfo, scan_index, histo);
+    CollectACProgressiveHistParamsImpl<1>(cinfo, comp_idx, Ss, Se, Al,
+                                          restart_interval, row_step, histo);
   } else {
-    CollectACProgressiveHistImpl<2>(cinfo, scan_index, histo);
+    CollectACProgressiveHistParamsImpl<2>(cinfo, comp_idx, Ss, Se, Al,
+                                          restart_interval, row_step, histo);
   }
 }
 
+void CollectACProgressiveHistSIMD(j_compress_ptr cinfo, int scan_index,
+                                  uint64_t* histo) {
+  const jpeg_scan_info* si = &cinfo->scan_info[scan_index];
+  CollectACProgressiveHistParamsSIMD(
+      cinfo, si->component_index[0], si->Ss, si->Se, si->Al,
+      cinfo->master->scan_token_info[scan_index].restart_interval, 1, histo);
+}
+
 template <int kAlMode>
-void CollectACRefinementHistImpl(j_compress_ptr cinfo, int scan_index,
-                                 uint64_t* JPEGLI_RESTRICT histo) {
+void CollectACRefinementHistParamsImpl(j_compress_ptr cinfo, int comp_idx,
+                                       int Ss, int Se, int Al,
+                                       size_t restart_interval,
+                                       JDIMENSION row_step,
+                                       uint64_t* JPEGLI_RESTRICT histo,
+                                       uint64_t* ref_bits_out) {
   jpeg_comp_master* m = cinfo->master;
-  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
-  const int comp_idx = scan_info->component_index[0];
   const jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
-  const int Al = scan_info->Al;
-  const int Ss = scan_info->Ss;
-  const int Se = scan_info->Se;
-  const size_t restart_interval = m->scan_token_info[scan_index].restart_interval;
   int restarts_to_go = restart_interval;
   int eob_run = 0;
   int eob_refbits = 0;
+  uint64_t total_refbits = 0;
   const auto flush_eob = [&]() {
     int nbits = jpegli::FloorLog2Nonzero<uint32_t>(eob_run);
     ++histo[nbits << 4u];
@@ -619,7 +627,7 @@ void CollectACRefinementHistImpl(j_compress_ptr cinfo, int scan_index,
   };
   const uint64_t range_mask =
       ((~uint64_t{0}) >> (63 - Se)) & ((~uint64_t{0}) << Ss);
-  for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+  for (JDIMENSION by = 0; by < comp->height_in_blocks; by += row_step) {
     JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
         reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx], by,
         1, FALSE);
@@ -656,6 +664,7 @@ void CollectACRefinementHistImpl(j_compress_ptr cinfo, int scan_index,
           }
           if (absval > 1) {
             ++block_nref;
+            ++total_refbits;
             continue;
           }
           if (eob_run > 0) flush_eob();
@@ -683,18 +692,36 @@ void CollectACRefinementHistImpl(j_compress_ptr cinfo, int scan_index,
     }
   }
   if (eob_run > 0) flush_eob();
+  if (ref_bits_out) *ref_bits_out = total_refbits;
+}
+
+void CollectACRefinementHistParamsSIMD(j_compress_ptr cinfo, int comp_idx,
+                                       int Ss, int Se, int Al,
+                                       size_t restart_interval,
+                                       JDIMENSION row_step, uint64_t* histo,
+                                       uint64_t* ref_bits_out) {
+  if (Al == 0) {
+    CollectACRefinementHistParamsImpl<0>(cinfo, comp_idx, Ss, Se, Al,
+                                         restart_interval, row_step, histo,
+                                         ref_bits_out);
+  } else if (Al <= 14) {
+    CollectACRefinementHistParamsImpl<1>(cinfo, comp_idx, Ss, Se, Al,
+                                         restart_interval, row_step, histo,
+                                         ref_bits_out);
+  } else {
+    CollectACRefinementHistParamsImpl<2>(cinfo, comp_idx, Ss, Se, Al,
+                                         restart_interval, row_step, histo,
+                                         ref_bits_out);
+  }
 }
 
 void CollectACRefinementHistSIMD(j_compress_ptr cinfo, int scan_index,
                                  uint64_t* histo) {
-  const int Al = cinfo->scan_info[scan_index].Al;
-  if (Al == 0) {
-    CollectACRefinementHistImpl<0>(cinfo, scan_index, histo);
-  } else if (Al <= 14) {
-    CollectACRefinementHistImpl<1>(cinfo, scan_index, histo);
-  } else {
-    CollectACRefinementHistImpl<2>(cinfo, scan_index, histo);
-  }
+  const jpeg_scan_info* si = &cinfo->scan_info[scan_index];
+  CollectACRefinementHistParamsSIMD(
+      cinfo, si->component_index[0], si->Ss, si->Se, si->Al,
+      cinfo->master->scan_token_info[scan_index].restart_interval, 1, histo,
+      nullptr);
 }
 
 void CollectSequentialBlockHistSIMD(const coeff_t* JPEGLI_RESTRICT block,
@@ -1190,6 +1217,8 @@ HWY_EXPORT(TokenizeACProgressiveScanSIMD);
 HWY_EXPORT(TokenizeACRefinementScanSIMD);
 HWY_EXPORT(CollectACProgressiveHistSIMD);
 HWY_EXPORT(CollectACRefinementHistSIMD);
+HWY_EXPORT(CollectACProgressiveHistParamsSIMD);
+HWY_EXPORT(CollectACRefinementHistParamsSIMD);
 HWY_EXPORT(CollectSequentialBlockHistSIMD);
 HWY_EXPORT(WriteACProgressiveDirectSIMD);
 HWY_EXPORT(WriteACRefinementDirectSIMD);
@@ -1494,16 +1523,24 @@ void ClusterJpegHistograms(j_compress_ptr cinfo, const Histogram* histograms,
   // extended sequential mode.
   const bool force_baseline =
       !cinfo->progressive_mode && cinfo->master->force_baseline;
+  std::vector<float> single_costs(num, 0.0f);
+  std::vector<bool> non_empty(num, false);
+  for (size_t i = 0; i < num; ++i) {
+    if (!IsEmptyHistogram(histograms[i])) {
+      non_empty[i] = true;
+      single_costs[i] = HistogramCost(histograms[i]);
+    }
+  }
 
   for (size_t i = 0; i < num; ++i) {
-    const Histogram& cur = histograms[i];
-    if (IsEmptyHistogram(cur)) {
+    if (!non_empty[i]) {
       continue;
     }
+    const Histogram& cur = histograms[i];
     size_t best_slot = slot_histograms.size();
     float best_cost = force_baseline && best_slot > 1
                           ? std::numeric_limits<float>::max()
-                          : HistogramCost(cur);
+                          : single_costs[i];
     for (size_t j = 0; j < slot_histograms.size(); ++j) {
       size_t prev_idx = slot_histograms[j];
       const Histogram& prev = clusters->histograms[prev_idx];
@@ -1526,8 +1563,26 @@ void ClusterJpegHistograms(j_compress_ptr cinfo, const Histogram* histograms,
         slot_histograms.push_back(histogram_index);
         slot_costs.push_back(best_cost);
       } else {
-        // TODO(szabadka) Find the best histogram to replace.
-        best_slot = (clusters->slot_ids.back() + 1) % 4;
+        // Look ahead to evict the slot with the smallest future merge benefit.
+        size_t evict_slot = (clusters->slot_ids.back() + 1) % 4;
+        float min_future_saving = std::numeric_limits<float>::max();
+        for (size_t s = 0; s < 4; ++s) {
+          const Histogram& sh = clusters->histograms[slot_histograms[s]];
+          float scost = slot_costs[s];
+          float best_saving = 0.0f;
+          for (size_t k = i + 1; k < num; ++k) {
+            if (!non_empty[k]) continue;
+            Histogram comb;
+            AddHistograms(sh, histograms[k], &comb);
+            float saving = scost + single_costs[k] - HistogramCost(comb);
+            if (saving > best_saving) best_saving = saving;
+          }
+          if (best_saving < min_future_saving) {
+            min_future_saving = best_saving;
+            evict_slot = s;
+          }
+        }
+        best_slot = evict_slot;
       }
       slot_histograms[best_slot] = histogram_index;
       slot_costs[best_slot] = best_cost;
@@ -1872,6 +1927,280 @@ void OptimizeHuffmanCodes(j_compress_ptr cinfo) {
   std::vector<Histogram> histograms(m->num_contexts);
   BuildHistograms(cinfo, histograms.data());
   FinalizeHuffmanCodesFromHistograms(cinfo, histograms.data());
+}
+
+namespace {
+
+constexpr uint8_t kNumExtraBitsOpt[256] = {
+    0,  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    1,  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    2,  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    3,  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    4,  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    5,  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    6,  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    7,  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    8,  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    9,  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    11, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    13, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+    0,  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,  //
+};
+
+JPEGLI_NOINLINE double EstimateACScanBits(j_compress_ptr cinfo, int comp_idx,
+                                          int Ss, int Se, int Ah, int Al,
+                                          size_t restart_interval,
+                                          JDIMENSION row_step) {
+  Histogram histo;
+  uint64_t ref_bits = 0;
+  if (Ah == 0) {
+    HWY_DYNAMIC_DISPATCH(CollectACProgressiveHistParamsSIMD)
+    (cinfo, comp_idx, Ss, Se, Al, restart_interval, row_step, histo.count);
+  } else {
+    HWY_DYNAMIC_DISPATCH(CollectACRefinementHistParamsSIMD)
+    (cinfo, comp_idx, Ss, Se, Al, restart_interval, row_step, histo.count,
+     &ref_bits);
+  }
+  uint64_t counts[kJpegHuffmanAlphabetSize + 1];
+  uint8_t depths[kJpegHuffmanAlphabetSize + 1] = {};
+  for (size_t i = 0; i < kJpegHuffmanAlphabetSize; ++i) {
+    counts[i] = histo.count[i];
+  }
+  counts[kJpegHuffmanAlphabetSize] = 1;
+  CreateHuffmanTree(counts, kJpegHuffmanAlphabetSize + 1,
+                    kJpegHuffmanMaxBitLength, depths);
+  double header_bits = 80.0 + (1 + kJpegHuffmanMaxBitLength) * 8.0;
+  double data_bits = static_cast<double>(ref_bits);
+  for (size_t i = 0; i < kJpegHuffmanAlphabetSize; ++i) {
+    if (depths[i] > 0) {
+      header_bits += 8.0;
+      data_bits += static_cast<double>(counts[i]) *
+                   (depths[i] + kNumExtraBitsOpt[i]);
+    }
+  }
+  const double scale =
+      row_step > 1
+          ? static_cast<double>(cinfo->comp_info[comp_idx].height_in_blocks) /
+                static_cast<double>(
+                    DivCeil(cinfo->comp_info[comp_idx].height_in_blocks,
+                            row_step))
+          : 1.0;
+  return header_bits + data_bits * scale;
+}
+
+struct OptScan {
+  int comp;
+  int Ss;
+  int Se;
+  int Ah;
+  int Al;
+};
+
+}  // namespace
+
+void OptimizeProgressiveScanScript(j_compress_ptr cinfo) {
+  jpeg_comp_master* m = cinfo->master;
+  if (!cinfo->progressive_mode || !cinfo->optimize_coding ||
+      cinfo->scan_info != cinfo->script_space || m->progressive_level < 2) {
+    return;
+  }
+
+  // Keep existing DC scans verbatim.
+  std::vector<jpeg_scan_info> new_scans;
+  for (int i = 0; i < cinfo->num_scans; ++i) {
+    if (cinfo->scan_info[i].Ss == 0) {
+      new_scans.push_back(cinfo->scan_info[i]);
+    }
+  }
+
+  // Per-component optimal AC scan decomposition.
+  std::vector<OptScan> all_ac_scans;
+  const int splits[4] = {2, 5, 8, 14};
+  for (int c = 0; c < cinfo->num_components; ++c) {
+    const jpeg_component_info* comp = &cinfo->comp_info[c];
+    size_t ri = 0;
+    if (cinfo->restart_in_rows <= 0) {
+      ri = cinfo->restart_interval;
+    } else {
+      ri = std::min<size_t>(comp->width_in_blocks * cinfo->restart_in_rows,
+                            65535u);
+    }
+    const JDIMENSION row_step =
+        (ri == 0 && comp->height_in_blocks >= 48) ? 4 : 1;
+
+    // Helper: best Al in {0, 1, 2[, 3]} for band [s..63].
+    auto best_tail = [&](int s, double* out_cost, int* out_al) {
+      double c0 = EstimateACScanBits(cinfo, c, s, 63, 0, 0, ri, row_step);
+      double ref10 = EstimateACScanBits(cinfo, c, s, 63, 1, 0, ri, row_step);
+      double c1 = EstimateACScanBits(cinfo, c, s, 63, 0, 1, ri, row_step) + ref10;
+      double best_c = c0;
+      int best_al = 0;
+      if (c1 < best_c) {
+        best_c = c1;
+        best_al = 1;
+      }
+      double ref21 = EstimateACScanBits(cinfo, c, s, 63, 2, 1, ri, row_step);
+      double c2 = EstimateACScanBits(cinfo, c, s, 63, 0, 2, ri, row_step) +
+                  ref21 + ref10;
+      if (c2 < best_c) {
+        best_c = c2;
+        best_al = 2;
+        double ref32 = EstimateACScanBits(cinfo, c, s, 63, 3, 2, ri, row_step);
+        double c3 = EstimateACScanBits(cinfo, c, s, 63, 0, 3, ri, row_step) +
+                    ref32 + ref21 + ref10;
+        if (c3 < best_c) {
+          best_c = c3;
+          best_al = 3;
+        }
+      }
+      *out_cost = best_c;
+      *out_al = best_al;
+    };
+
+    double best_total = 0.0;
+    std::vector<OptScan> best_plan;
+
+    // 1-band: [1..63]
+    {
+      double tc;
+      int al;
+      best_tail(1, &tc, &al);
+      best_total = tc;
+      best_plan.clear();
+      best_plan.push_back({c, 1, 63, 0, al});
+      for (int a = al; a > 0; --a) {
+        best_plan.push_back({c, 1, 63, a, a - 1});
+      }
+    }
+
+    // 2-band: [1..S] (Al=0) + [S+1..63] (best Al)
+    double lo_cost[4] = {};
+    double hi_cost[4] = {};
+    int hi_al[4] = {};
+    for (int si = 0; si < 4; ++si) {
+      int S = splits[si];
+      lo_cost[si] = EstimateACScanBits(cinfo, c, 1, S, 0, 0, ri, row_step);
+      best_tail(S + 1, &hi_cost[si], &hi_al[si]);
+      double total = lo_cost[si] + hi_cost[si];
+      if (total < best_total) {
+        best_total = total;
+        best_plan.clear();
+        best_plan.push_back({c, 1, S, 0, 0});
+        best_plan.push_back({c, S + 1, 63, 0, hi_al[si]});
+        for (int a = hi_al[si]; a > 0; --a) {
+          best_plan.push_back({c, S + 1, 63, a, a - 1});
+        }
+      }
+    }
+
+    // 3-band: [1..2] + [3..8] + [9..63], and [1..5] + [6..14] + [15..63]
+    const int mid_pairs[2][2] = {{0, 2}, {1, 3}};
+    for (int mp = 0; mp < 2; ++mp) {
+      int i_lo = mid_pairs[mp][0];
+      int i_hi = mid_pairs[mp][1];
+      int s1 = splits[i_lo];
+      int s2 = splits[i_hi];
+      double mid_c =
+          EstimateACScanBits(cinfo, c, s1 + 1, s2, 0, 0, ri, row_step);
+      double total = lo_cost[i_lo] + mid_c + hi_cost[i_hi];
+      if (total < best_total) {
+        best_total = total;
+        best_plan.clear();
+        best_plan.push_back({c, 1, s1, 0, 0});
+        best_plan.push_back({c, s1 + 1, s2, 0, 0});
+        best_plan.push_back({c, s2 + 1, 63, 0, hi_al[i_hi]});
+        for (int a = hi_al[i_hi]; a > 0; --a) {
+          best_plan.push_back({c, s2 + 1, 63, a, a - 1});
+        }
+      }
+    }
+
+    for (const auto& s : best_plan) {
+      all_ac_scans.push_back(s);
+    }
+  }
+
+  // Order AC scans by stage so similar scans across components sit adjacent
+  // and share Huffman tables in ClusterJpegHistograms:
+  // 1) low-band first scans (Ah==0, Se<63) ordered by Ss
+  // 2) high-band first scans (Ah==0, Se==63) ordered by Al descending
+  // 3) refinement scans (Ah>0) ordered by Al descending
+  std::stable_sort(all_ac_scans.begin(), all_ac_scans.end(),
+                   [](const OptScan& a, const OptScan& b) {
+                     auto key = [](const OptScan& s) {
+                       if (s.Ah == 0 && s.Se < 63) return s.Ss;
+                       if (s.Ah == 0) return 100 - s.Al;
+                       return 200 - s.Al;
+                     };
+                     return key(a) < key(b);
+                   });
+
+  for (const auto& s : all_ac_scans) {
+    jpeg_scan_info si = {};
+    si.comps_in_scan = 1;
+    si.component_index[0] = s.comp;
+    si.Ss = s.Ss;
+    si.Se = s.Se;
+    si.Ah = s.Ah;
+    si.Al = s.Al;
+    new_scans.push_back(si);
+  }
+
+  cinfo->script_space_size = static_cast<int>(new_scans.size());
+  cinfo->script_space =
+      Allocate<jpeg_scan_info>(cinfo, cinfo->script_space_size, JPOOL_IMAGE);
+  memcpy(cinfo->script_space, new_scans.data(),
+         new_scans.size() * sizeof(jpeg_scan_info));
+  cinfo->scan_info = cinfo->script_space;
+  cinfo->num_scans = cinfo->script_space_size;
+
+  // Rebuild scan_token_info, ac_ctx_offset, and num_contexts.
+  m->scan_token_info =
+      Allocate<ScanTokenInfo>(cinfo, cinfo->num_scans, JPOOL_IMAGE);
+  memset(m->scan_token_info, 0, cinfo->num_scans * sizeof(ScanTokenInfo));
+  m->ac_ctx_offset = Allocate<uint8_t>(cinfo, cinfo->num_scans, JPOOL_IMAGE);
+  size_t num_ac_contexts = 0;
+  for (int i = 0; i < cinfo->num_scans; ++i) {
+    const jpeg_scan_info* si = &cinfo->scan_info[i];
+    m->ac_ctx_offset[i] = 4 + num_ac_contexts;
+    if (si->Se > 0) {
+      num_ac_contexts += si->comps_in_scan;
+    }
+    ScanTokenInfo* sti = &m->scan_token_info[i];
+    if (si->comps_in_scan == 1) {
+      const jpeg_component_info* comp = &cinfo->comp_info[si->component_index[0]];
+      sti->MCUs_per_row = comp->width_in_blocks;
+      sti->MCU_rows_in_scan = comp->height_in_blocks;
+      sti->blocks_in_MCU = 1;
+    } else {
+      sti->MCUs_per_row =
+          DivCeil(cinfo->image_width, DCTSIZE * cinfo->max_h_samp_factor);
+      sti->MCU_rows_in_scan =
+          DivCeil(cinfo->image_height, DCTSIZE * cinfo->max_v_samp_factor);
+      sti->blocks_in_MCU = 0;
+      for (int j = 0; j < si->comps_in_scan; ++j) {
+        const jpeg_component_info* comp =
+            &cinfo->comp_info[si->component_index[j]];
+        sti->blocks_in_MCU +=
+            static_cast<size_t>(comp->h_samp_factor) * comp->v_samp_factor;
+      }
+    }
+    size_t num_MCUs = sti->MCU_rows_in_scan * sti->MCUs_per_row;
+    sti->num_blocks = num_MCUs * sti->blocks_in_MCU;
+    if (cinfo->restart_in_rows <= 0) {
+      sti->restart_interval = cinfo->restart_interval;
+    } else {
+      sti->restart_interval =
+          std::min<size_t>(sti->MCUs_per_row * cinfo->restart_in_rows, 65535u);
+    }
+    sti->num_restarts = sti->restart_interval > 0
+                            ? DivCeil(num_MCUs, sti->restart_interval)
+                            : 1;
+  }
+  m->num_contexts = 4 + num_ac_contexts;
 }
 
 void OptimizeHuffmanCodesDirect(j_compress_ptr cinfo) {

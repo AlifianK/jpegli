@@ -19,7 +19,9 @@
 
 #include <hwy/highway.h>
 
+#include "lib/base/bits.h"
 #include "lib/base/compiler_specific.h"
+#include "lib/jpegli/common_internal.h"
 #include "lib/jpegli/transpose-inl.h"
 
 HWY_BEFORE_NAMESPACE();
@@ -660,6 +662,250 @@ JPEGLI_INLINE int16_t ComputeCoefficientBlockZigZag16(
   }
   return cblock[0];
 #endif
+}
+
+// Annex K AC Huffman code length + extra bits (run<<4 | nbits) for luma (0)
+// and chroma (1), used by psychovisual AC trellis quantization.
+constexpr uint8_t kTrellisACBits[2][256] = {
+    {// Luma AC: EOB=4, ZRL=11
+     4,  3,  4,  6,  8, 10, 13, 15, 18, 25, 26, 27, 28, 29, 30, 31,
+    28,  5,  7, 10, 13, 16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28,  6, 10, 13, 16, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28,  7, 11, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28,  7, 12, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28,  8, 13, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28,  8, 14, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28,  9, 14, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28, 10, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28, 10, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28, 10, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28, 11, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28, 11, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28, 12, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    11, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31},
+    {// Chroma AC: EOB=2, ZRL=10
+     2,  3,  5,  7,  9, 10, 12, 14, 17, 19, 22, 27, 28, 29, 30, 31,
+    28,  5,  8, 11, 13, 16, 18, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28,  6, 10, 13, 16, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28,  6, 10, 13, 16, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28,  7, 11, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28,  7, 12, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28,  8, 13, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28,  8, 13, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28,  9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28, 10, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28, 10, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28, 10, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28, 10, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28, 12, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    28, 15, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    10, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31},
+};
+
+constexpr uint8_t kTrellisDCBits[2][16] = {
+    // Luma DC (Annex K Table K.3): huff_len + extra_bits.
+    {2, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28},
+    // Chroma DC (Annex K Table K.4): huff_len + extra_bits.
+    {2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30},
+};
+
+JPEGLI_INLINE int16_t ComputeCoefficientBlockTrellisZigZag16(
+    const float* JPEGLI_RESTRICT pixels, size_t stride,
+    const float* JPEGLI_RESTRICT qmc, int16_t last_dc_coeff,
+    const float* zero_bias_offset, const float* zero_bias_mul,
+    const float* JPEGLI_RESTRICT lam_ac_bits, float lam,
+    float* JPEGLI_RESTRICT tmp, int16_t* JPEGLI_RESTRICT cblock,
+    float* out_dc_float) {
+  HWY_ALIGN float qval_nat[DCTSIZE2];
+  float dc0;
+#if HWY_CAP_GE256
+  (void)tmp;
+  const HWY_CAPPED(float, 8) d8;
+  auto v0 = LoadU(d8, pixels + 0 * stride);
+  auto v1 = LoadU(d8, pixels + 1 * stride);
+  auto v2 = LoadU(d8, pixels + 2 * stride);
+  auto v3 = LoadU(d8, pixels + 3 * stride);
+  auto v4 = LoadU(d8, pixels + 4 * stride);
+  auto v5 = LoadU(d8, pixels + 5 * stride);
+  auto v6 = LoadU(d8, pixels + 6 * stride);
+  auto v7 = LoadU(d8, pixels + 7 * stride);
+  DCT1D8Regs(v0, v1, v2, v3, v4, v5, v6, v7);
+  Transpose8x8Regs(v0, v1, v2, v3, v4, v5, v6, v7);
+  DCT1D8Regs(v0, v1, v2, v3, v4, v5, v6, v7);
+  Transpose8x8Regs(v0, v1, v2, v3, v4, v5, v6, v7);
+  const auto inv64 = Set(d8, 1.0f / 64.0f);
+  v0 = Mul(v0, inv64);
+  v1 = Mul(v1, inv64);
+  v2 = Mul(v2, inv64);
+  v3 = Mul(v3, inv64);
+  v4 = Mul(v4, inv64);
+  v5 = Mul(v5, inv64);
+  v6 = Mul(v6, inv64);
+  v7 = Mul(v7, inv64);
+  dc0 = GetLane(v0);
+  v0 = Mul(v0, Load(d8, qmc + 0));
+  v1 = Mul(v1, Load(d8, qmc + 8));
+  v2 = Mul(v2, Load(d8, qmc + 16));
+  v3 = Mul(v3, Load(d8, qmc + 24));
+  v4 = Mul(v4, Load(d8, qmc + 32));
+  v5 = Mul(v5, Load(d8, qmc + 40));
+  v6 = Mul(v6, Load(d8, qmc + 48));
+  v7 = Mul(v7, Load(d8, qmc + 56));
+  Store(v0, d8, qval_nat + 0);
+  Store(v1, d8, qval_nat + 8);
+  Store(v2, d8, qval_nat + 16);
+  Store(v3, d8, qval_nat + 24);
+  Store(v4, d8, qval_nat + 32);
+  Store(v5, d8, qval_nat + 40);
+  Store(v6, d8, qval_nat + 48);
+  Store(v7, d8, qval_nat + 56);
+#else
+  float* JPEGLI_RESTRICT dct = tmp;
+  float* JPEGLI_RESTRICT scratch_space = tmp + DCTSIZE2;
+  TransformFromPixels(pixels, stride, dct, scratch_space);
+  dc0 = dct[0];
+  for (int k = 0; k < DCTSIZE2; ++k) {
+    qval_nat[k] = dct[k] * qmc[k];
+  }
+#endif
+  static constexpr float kDCBias = 128.0f;
+  const float dc = (dc0 - kDCBias) * qmc[0];
+  if (out_dc_float) *out_dc_float = dc;
+  (void)zero_bias_mul;
+  const float dc_threshold = zero_bias_offset[0];
+  int16_t dc_val;
+  if (std::abs(dc - last_dc_coeff) < dc_threshold) {
+    dc_val = last_dc_coeff;
+  } else {
+    dc_val = static_cast<int16_t>(std::round(dc));
+  }
+
+  memset(cblock, 0, DCTSIZE2 * sizeof(int16_t));
+  cblock[0] = dc_val;
+
+  int nz_pos[64];
+  float nz_x[64];
+  int m = 0;
+  for (int k = 1; k < DCTSIZE2; ++k) {
+    const float x = qval_nat[kJPEGNaturalOrder[k]];
+    if (std::abs(x) >= 0.5f) {
+      nz_pos[m] = k;
+      nz_x[m] = x;
+      ++m;
+    }
+  }
+  if (m == 0) {
+    return dc_val;
+  }
+
+  const float eob_cost_val = lam_ac_bits[0];
+  const float zrl_cost_val = lam_ac_bits[0xf0];
+  const float max_cand_saving = lam * 16.0f;
+
+  float zero_dist_prefix[64];
+  float zsum = 0.0f;
+  for (int i = 0; i < m; ++i) {
+    zsum += nz_x[i] * nz_x[i];
+    zero_dist_prefix[i] = zsum;
+  }
+
+  float dp_adj[64];
+  int8_t dp_prev[64];
+  int16_t dp_val[64];
+
+  for (int i = 0; i < m; ++i) {
+    const int k = nz_pos[i];
+    const float x = nz_x[i];
+    int q_r = static_cast<int>(std::round(x));
+    if (q_r > 32767) q_r = 32767;
+    if (q_r < -32767) q_r = -32767;
+    const int aq = q_r < 0 ? -q_r : q_r;
+    const int nbits1 =
+        std::min(15, static_cast<int>(FloorLog2Nonzero<uint32_t>(aq) + 1));
+
+    int cands[2];
+    int cand_nbits[2];
+    float cand_d[2];
+    int ncands = 1;
+    cands[0] = q_r;
+    cand_nbits[0] = nbits1;
+    const float err0 = x - static_cast<float>(q_r);
+    cand_d[0] = err0 * err0;
+    if (nbits1 >= 2) {
+      const int aq2 = (1 << (nbits1 - 1)) - 1;
+      const int c2 = q_r < 0 ? -aq2 : aq2;
+      const float err1 = x - static_cast<float>(c2);
+      const float d1 = err1 * err1;
+      if (d1 - cand_d[0] < max_cand_saving) {
+        cands[1] = c2;
+        cand_nbits[1] = nbits1 - 1;
+        cand_d[1] = d1;
+        ncands = 2;
+      }
+    }
+
+    float best_cost = 1e30f;
+    int best_p = -1;
+    int best_c = q_r;
+    const float zp_prev = i > 0 ? zero_dist_prefix[i - 1] : 0.0f;
+
+    for (int ci = 0; ci < ncands; ++ci) {
+      const int nb = cand_nbits[ci];
+      const float base_d = zp_prev + cand_d[ci];
+      // Predecessor p = -1 (first nonzero AC coeff in block).
+      {
+        const int run = k - 1;
+        const float rcost =
+            (run >> 4) * zrl_cost_val + lam_ac_bits[((run & 15) << 4) | nb];
+        const float cost = base_d + rcost;
+        if (cost < best_cost) {
+          best_cost = cost;
+          best_p = -1;
+          best_c = cands[ci];
+        }
+      }
+      const float best_thresh = best_cost - base_d;
+      float inner_best = best_thresh;
+      int inner_p = -2;
+      for (int p = 0; p < i; ++p) {
+        const int run = k - nz_pos[p] - 1;
+        const float rcost =
+            (run >= 16 ? (run >> 4) * zrl_cost_val : 0.0f) +
+            lam_ac_bits[((run & 15) << 4) | nb];
+        const float cost = dp_adj[p] + rcost;
+        if (cost < inner_best) {
+          inner_best = cost;
+          inner_p = p;
+        }
+      }
+      if (inner_p != -2) {
+        best_cost = base_d + inner_best;
+        best_p = inner_p;
+        best_c = cands[ci];
+      }
+    }
+    dp_adj[i] = best_cost - zero_dist_prefix[i];
+    dp_prev[i] = static_cast<int8_t>(best_p);
+    dp_val[i] = static_cast<int16_t>(best_c);
+  }
+
+  // Pick optimal EOB position.
+  float best_total = eob_cost_val;  // all AC zero (relative to zsum)
+  int best_e = -1;
+  for (int e = 0; e < m; ++e) {
+    const float eob_c = nz_pos[e] < 63 ? eob_cost_val : 0.0f;
+    const float total = dp_adj[e] + eob_c;
+    if (total < best_total) {
+      best_total = total;
+      best_e = e;
+    }
+  }
+
+  for (int cur = best_e; cur >= 0; cur = dp_prev[cur]) {
+    cblock[nz_pos[cur]] = dp_val[cur];
+  }
+  return dc_val;
 }
 
 // NOLINTNEXTLINE(google-readability-namespace-comments)

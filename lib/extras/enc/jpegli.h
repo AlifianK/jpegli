@@ -29,6 +29,7 @@ struct JpegSettings {
   float quality = 0.0f;
   float distance = 1.f;
   bool use_adaptive_quantization = true;
+  bool use_trellis = true;
   bool use_std_quant_tables = false;
   int progressive_level = 2;
   bool optimize_coding = true;

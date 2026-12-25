@@ -483,6 +483,7 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
     }
     jpegli_enable_adaptive_quantization(
         &cinfo, TO_JPEGLI_BOOL(jpeg_settings.use_adaptive_quantization));
+    jpegli_set_trellis(&cinfo, TO_JPEGLI_BOOL(jpeg_settings.use_trellis));
     if (jpeg_settings.use_sharpyuv) {
       jpegli_set_sharp_yuv(&cinfo, TRUE);
     }

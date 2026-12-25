@@ -743,7 +743,8 @@ void InitQuantizer(j_compress_ptr cinfo, QuantPass pass) {
         m->zero_bias_offset[c][k] = k == 0 ? 0.0f : 0.5f;
       }
     }
-    if (cinfo->jpeg_color_space == JCS_YCbCr) {
+    if (cinfo->jpeg_color_space == JCS_YCbCr ||
+        cinfo->jpeg_color_space == JCS_GRAYSCALE) {
       float distance = QuantValsToDistance(cinfo);
       static const float kDistHQ = 1.0f;
       static const float kDistLQ = 3.0f;
@@ -760,7 +761,8 @@ void InitQuantizer(j_compress_ptr cinfo, QuantPass pass) {
         }
       }
     }
-  } else if (cinfo->jpeg_color_space == JCS_YCbCr) {
+  } else if (cinfo->jpeg_color_space == JCS_YCbCr ||
+             cinfo->jpeg_color_space == JCS_GRAYSCALE) {
     for (int c = 0; c < cinfo->num_components; ++c) {
       for (int k = 0; k < DCTSIZE2; ++k) {
         m->zero_bias_offset[c][k] =

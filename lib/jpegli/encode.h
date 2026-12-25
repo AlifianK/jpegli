@@ -148,6 +148,10 @@ void jpegli_enable_adaptive_quantization(j_compress_ptr cinfo, boolean value);
 // Enables linear-light sharp YUV downsampling.
 void jpegli_set_sharp_yuv(j_compress_ptr cinfo, boolean enable);
 
+// Enables rate-distortion optimal AC and DC trellis quantization.
+// Enabled by default.
+void jpegli_set_trellis(j_compress_ptr cinfo, boolean enable);
+
 // Sets the default progression parameters, where level 0 is sequential, and
 // greater level value means more progression steps. Default is 2.
 void jpegli_set_progressive_level(j_compress_ptr cinfo, int level);

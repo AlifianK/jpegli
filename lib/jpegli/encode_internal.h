@@ -77,6 +77,7 @@ struct jpeg_comp_master {
   bool use_std_tables;
   bool use_adaptive_quantization;
   bool use_sharpyuv;
+  bool use_trellis;
   int progressive_level;
   size_t xsize_blocks;
   size_t ysize_blocks;
@@ -141,6 +142,9 @@ struct jpeg_comp_master {
   float min_distance;
   float max_distance;
   jpegli::RowBuffer<float> sharpyuv_workspace[8];
+  float* dc_trellis_floats[jpegli::kMaxComponents];
+  int8_t* dc_trellis_prev;
+  int16_t* dc_trellis_cands;
 };
 
 #endif  // JPEGLI_LIB_JPEGLI_ENCODE_INTERNAL_H_
