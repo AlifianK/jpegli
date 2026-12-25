@@ -414,30 +414,38 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
     }
     jpegli_set_cicp_transfer_function(&cinfo, cicp_tf);
     jpegli_set_defaults(&cinfo);
+    for (int i = 0; i < cinfo.num_components; ++i) {
+      cinfo.comp_info[i].h_samp_factor = 1;
+      cinfo.comp_info[i].v_samp_factor = 1;
+    }
     if (!jpeg_settings.chroma_subsampling.empty()) {
+      int h = 1;
+      int v = 1;
       if (jpeg_settings.chroma_subsampling == "444") {
-        cinfo.comp_info[0].h_samp_factor = 1;
-        cinfo.comp_info[0].v_samp_factor = 1;
+        h = 1;
+        v = 1;
       } else if (jpeg_settings.chroma_subsampling == "440") {
-        cinfo.comp_info[0].h_samp_factor = 1;
-        cinfo.comp_info[0].v_samp_factor = 2;
+        h = 1;
+        v = 2;
       } else if (jpeg_settings.chroma_subsampling == "422") {
-        cinfo.comp_info[0].h_samp_factor = 2;
-        cinfo.comp_info[0].v_samp_factor = 1;
+        h = 2;
+        v = 1;
       } else if (jpeg_settings.chroma_subsampling == "420") {
-        cinfo.comp_info[0].h_samp_factor = 2;
-        cinfo.comp_info[0].v_samp_factor = 2;
+        h = 2;
+        v = 2;
       } else {
         return false;
       }
-      for (int i = 1; i < cinfo.num_components; ++i) {
-        cinfo.comp_info[i].h_samp_factor = 1;
-        cinfo.comp_info[i].v_samp_factor = 1;
+      if (cinfo.num_components >= 3) {
+        cinfo.comp_info[0].h_samp_factor = h;
+        cinfo.comp_info[0].v_samp_factor = v;
+        if (jpeg_settings.xyb) {
+          // For XYB, keep both X (0) and Y (1) at full resolution and
+          // subsample only B (2).
+          cinfo.comp_info[1].h_samp_factor = h;
+          cinfo.comp_info[1].v_samp_factor = v;
+        }
       }
-    } else if (!jpeg_settings.xyb) {
-      // Default is no chroma subsampling.
-      cinfo.comp_info[0].h_samp_factor = 1;
-      cinfo.comp_info[0].v_samp_factor = 1;
     }
     jpegli_enable_adaptive_quantization(
         &cinfo, TO_JPEGLI_BOOL(jpeg_settings.use_adaptive_quantization));
