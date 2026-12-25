@@ -184,7 +184,8 @@ void ValidateScanScript(j_compress_ptr cinfo) {
     if (si.Ss < 0 || si.Se < si.Ss || si.Se >= DCTSIZE2) {
       JPEGLI_ERROR("Invalid spectral range %d .. %d in scan", si.Ss, si.Se);
     }
-    if (si.Ah < 0 || si.Al < 0 || si.Al > kMaxRefinementBit) {
+    if (si.Ah < 0 || si.Ah > kMaxRefinementBit || si.Al < 0 ||
+        si.Al > kMaxRefinementBit) {
       JPEGLI_ERROR("Invalid refinement bits %d/%d", si.Ah, si.Al);
     }
     if (!cinfo->progressive_mode) {
@@ -290,6 +291,9 @@ void ProcessCompressionParams(j_compress_ptr cinfo) {
         comp->v_samp_factor > MAX_SAMP_FACTOR) {
       JPEGLI_ERROR("Invalid sampling factor %d x %d", comp->h_samp_factor,
                    comp->v_samp_factor);
+    }
+    if (comp->quant_tbl_no < 0 || comp->quant_tbl_no >= NUM_QUANT_TBLS) {
+      JPEGLI_ERROR("Invalid quant table index %d", comp->quant_tbl_no);
     }
     if (cinfo->num_components == 1) {
       // Force samp factors to 1x1 for single-component images.
@@ -944,7 +948,7 @@ void jpegli_add_quant_table(j_compress_ptr cinfo, int which_tbl,
                             const unsigned int* basic_table, int scale_factor,
                             boolean force_baseline) {
   CheckState(cinfo, jpegli::kEncStart);
-  if (which_tbl < 0 || which_tbl > NUM_QUANT_TBLS) {
+  if (which_tbl < 0 || which_tbl >= NUM_QUANT_TBLS) {
     JPEGLI_ERROR("Invalid quant table index %d", which_tbl);
   }
   if (cinfo->quant_tbl_ptrs[which_tbl] == nullptr) {
