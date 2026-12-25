@@ -69,11 +69,9 @@ Status VerifyInput(const PackedPixelFile& ppf) {
   JPEGLI_RETURN_IF_ERROR(
       Encoder::VerifyBitDepth(image.format.data_type, info.bits_per_sample,
                               info.exponent_bits_per_sample));
-  if ((image.format.data_type == JPEGLI_TYPE_UINT8 &&
-       info.bits_per_sample != 8) ||
-      (image.format.data_type == JPEGLI_TYPE_UINT16 &&
-       info.bits_per_sample != 16)) {
-    return JPEGLI_FAILURE("Only full bit depth unsigned types are supported.");
+  if (image.format.data_type == JPEGLI_TYPE_UINT8 &&
+      info.bits_per_sample != 8) {
+    return JPEGLI_FAILURE("Only full bit depth uint8 type is supported.");
   }
   return true;
 }
@@ -232,13 +230,14 @@ uint8_t LookupCICPTransferFunctionFromICCProfile(const uint8_t* icc_data,
   return kUnknownTf;
 }
 
-void ToFloatRow(const uint8_t* row_in, JpegliPixelFormat format, size_t xsize,
-                size_t c_out, float* row_out) {
+void ToFloatRow(const uint8_t* row_in, JpegliPixelFormat format,
+                uint32_t bits_per_sample, size_t xsize, size_t c_out,
+                float* row_out) {
   bool is_little_endian =
       (format.endianness == JPEGLI_LITTLE_ENDIAN ||
        (format.endianness == JPEGLI_NATIVE_ENDIAN && IsLittleEndian()));
   static constexpr double kMul8 = 1.0 / 255.0;
-  static constexpr double kMul16 = 1.0 / 65535.0;
+  const double mul16 = 1.0 / ((1u << bits_per_sample) - 1);
   const size_t c_in = format.num_channels;
   if (format.data_type == JPEGLI_TYPE_UINT8) {
     for (size_t x = 0; x < xsize; ++x) {
@@ -251,14 +250,14 @@ void ToFloatRow(const uint8_t* row_in, JpegliPixelFormat format, size_t xsize,
     for (size_t x = 0; x < xsize; ++x) {
       for (size_t c = 0; c < c_out; ++c) {
         const size_t ix = c_in * x + c;
-        row_out[c_out * x + c] = LoadLE16(&row_in[2 * ix]) * kMul16;
+        row_out[c_out * x + c] = LoadLE16(&row_in[2 * ix]) * mul16;
       }
     }
   } else if (format.data_type == JPEGLI_TYPE_UINT16 && !is_little_endian) {
     for (size_t x = 0; x < xsize; ++x) {
       for (size_t c = 0; c < c_out; ++c) {
         const size_t ix = c_in * x + c;
-        row_out[c_out * x + c] = LoadBE16(&row_in[2 * ix]) * kMul16;
+        row_out[c_out * x + c] = LoadBE16(&row_in[2 * ix]) * mul16;
       }
     }
   } else if (format.data_type == JPEGLI_TYPE_FLOAT && is_little_endian) {
@@ -371,6 +370,7 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
   unsigned char* output_buffer = nullptr;
   unsigned long output_size = 0;  // NOLINT
   std::vector<uint8_t> row_bytes;
+  std::vector<float> float_row;
   const size_t max_vector_size = MaxVectorSize();
   size_t rowlen = RoundUpTo(ppf.info.xsize, max_vector_size);
   hwy::AlignedFreeUniquePtr<float[]> xyb_tmp =
@@ -470,7 +470,10 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
       cinfo.write_Adobe_marker = JPEGLI_FALSE;
     }
     const PackedImage& image = ppf.frames[0].color;
-    if (jpeg_settings.xyb) {
+    const bool needs_float_conversion =
+        !jpeg_settings.xyb && image.format.data_type == JPEGLI_TYPE_UINT16 &&
+        info.bits_per_sample != 16;
+    if (jpeg_settings.xyb || needs_float_conversion) {
       jpegli_set_input_format(&cinfo, JPEGLI_TYPE_FLOAT, JPEGLI_NATIVE_ENDIAN);
     } else {
       jpegli_set_input_format(&cinfo, image.format.data_type,
@@ -491,8 +494,9 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
       float* dst_buf = c_transform.BufDst(0);
       for (size_t y = 0; y < image.ysize; ++y) {
         // convert to float
-        ToFloatRow(&pixels[y * image.stride], image.format, image.xsize,
-                   info.num_color_channels, src_buf);
+        ToFloatRow(&pixels[y * image.stride], image.format,
+                   info.bits_per_sample, image.xsize, info.num_color_channels,
+                   src_buf);
         // convert to linear srgb
         if (!c_transform.Run(0, src_buf, dst_buf, image.xsize)) {
           return false;
@@ -519,6 +523,15 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
         }
         // feed to jpegli as native endian floats
         JSAMPROW row[] = {reinterpret_cast<uint8_t*>(row_out)};
+        jpegli_write_scanlines(&cinfo, row, 1);
+      }
+    } else if (needs_float_conversion) {
+      float_row.resize(info.xsize * cinfo.num_components);
+      for (size_t y = 0; y < info.ysize; ++y) {
+        ToFloatRow(&pixels[y * image.stride], image.format,
+                   info.bits_per_sample, info.xsize, cinfo.num_components,
+                   float_row.data());
+        JSAMPROW row[] = {reinterpret_cast<uint8_t*>(float_row.data())};
         jpegli_write_scanlines(&cinfo, row, 1);
       }
     } else {
