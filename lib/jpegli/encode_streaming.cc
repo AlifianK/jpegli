@@ -191,27 +191,34 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
             aq_strength = qf[iy * qf_stride + bx * h_factor];
           }
           const float* pixels = imcu_start[c] + (iy * stride + bx) * DCTSIZE;
-          ComputeCoefficientBlock(pixels, stride, qmc, last_dc_coeff[c],
-                                  aq_strength, zero_bias_offset, zero_bias_mul,
-                                  m->dct_buffer, block);
           if (kMode == kStreamingModeCoefficients) {
             JCOEF* cblock = &blocks[c][iy][bx][0];
-            for (int k = 0; k < DCTSIZE2; ++k) {
-              cblock[k] = block[kJPEGNaturalOrder[k]];
+            last_dc_coeff[c] = ComputeCoefficientBlockZigZag16(
+                pixels, stride, qmc, last_dc_coeff[c], aq_strength,
+                zero_bias_offset, zero_bias_mul, m->dct_buffer, block, cblock);
+          } else if (kMode == kStreamingModeTokens) {
+            HWY_ALIGN int16_t zz_block[DCTSIZE2];
+            int16_t new_dc = ComputeCoefficientBlockZigZag16(
+                pixels, stride, qmc, last_dc_coeff[c], aq_strength,
+                zero_bias_offset, zero_bias_mul, m->dct_buffer, block,
+                zz_block);
+            ComputeTokensForBlock<int16_t, true>(zz_block, last_dc_coeff[c], c,
+                                                 c + 4, &m->next_token);
+            last_dc_coeff[c] = new_dc;
+          } else {
+            ComputeCoefficientBlock(pixels, stride, qmc, last_dc_coeff[c],
+                                    aq_strength, zero_bias_offset,
+                                    zero_bias_mul, m->dct_buffer, block);
+            block[0] -= last_dc_coeff[c];
+            last_dc_coeff[c] += block[0];
+            if (kMode == kStreamingModeBits) {
+              ZigZagShuffle(block);
+              const int num_nonzeros = CompactBlock(block, nonzero_idx);
+              const bool emit_eob = nonzero_idx[num_nonzeros - 1] < 1008;
+              ComputeSymbols(num_nonzeros, nonzero_idx, block, symbols);
+              WriteBlock(symbols, block, num_nonzeros, emit_eob, dc_code,
+                         ac_code, bw);
             }
-          }
-          block[0] -= last_dc_coeff[c];
-          last_dc_coeff[c] += block[0];
-          if (kMode == kStreamingModeTokens) {
-            ComputeTokensForBlock<int32_t, false>(block, 0, c, c + 4,
-                                                  &m->next_token);
-          } else if (kMode == kStreamingModeBits) {
-            ZigZagShuffle(block);
-            const int num_nonzeros = CompactBlock(block, nonzero_idx);
-            const bool emit_eob = nonzero_idx[num_nonzeros - 1] < 1008;
-            ComputeSymbols(num_nonzeros, nonzero_idx, block, symbols);
-            WriteBlock(symbols, block, num_nonzeros, emit_eob, dc_code, ac_code,
-                       bw);
           }
         }
       }

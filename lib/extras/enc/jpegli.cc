@@ -492,35 +492,70 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
     if (jpeg_settings.xyb) {
       float* src_buf = c_transform.BufSrc(0);
       float* dst_buf = c_transform.BufDst(0);
+      float* row0 = &xyb_tmp[0];
+      float* row1 = &xyb_tmp[rowlen];
+      float* row2 = &xyb_tmp[2 * rowlen];
+      float* row_out = &xyb_tmp[3 * rowlen];
+      const bool use_srgb_lut =
+          image.format.data_type == JPEGLI_TYPE_UINT8 &&
+          info.num_color_channels == 3 && color_encoding.IsSRGB();
+      float srgb_lut[256];
+      if (use_srgb_lut) {
+        size_t pos = 0;
+        while (pos < 256) {
+          size_t chunk = std::min<size_t>(256 - pos, image.xsize);
+          for (size_t i = 0; i < chunk; ++i) {
+            float v = static_cast<float>((pos + i) * (1.0 / 255.0));
+            src_buf[3 * i + 0] = v;
+            src_buf[3 * i + 1] = v;
+            src_buf[3 * i + 2] = v;
+          }
+          if (!c_transform.Run(0, src_buf, dst_buf, chunk)) {
+            return false;
+          }
+          for (size_t i = 0; i < chunk; ++i) {
+            srgb_lut[pos + i] = dst_buf[3 * i + 0];
+          }
+          pos += chunk;
+        }
+      }
+      const size_t c_in = image.format.num_channels;
       for (size_t y = 0; y < image.ysize; ++y) {
-        // convert to float
-        ToFloatRow(&pixels[y * image.stride], image.format,
-                   info.bits_per_sample, image.xsize, info.num_color_channels,
-                   src_buf);
-        // convert to linear srgb
-        if (!c_transform.Run(0, src_buf, dst_buf, image.xsize)) {
-          return false;
+        if (use_srgb_lut) {
+          const uint8_t* row_in = &pixels[y * image.stride];
+          if (c_in == 3) {
+            for (size_t x = 0; x < image.xsize; ++x) {
+              row0[x] = srgb_lut[row_in[3 * x + 0]];
+              row1[x] = srgb_lut[row_in[3 * x + 1]];
+              row2[x] = srgb_lut[row_in[3 * x + 2]];
+            }
+          } else {
+            for (size_t x = 0; x < image.xsize; ++x) {
+              row0[x] = srgb_lut[row_in[c_in * x + 0]];
+              row1[x] = srgb_lut[row_in[c_in * x + 1]];
+              row2[x] = srgb_lut[row_in[c_in * x + 2]];
+            }
+          }
+        } else {
+          // convert to float
+          ToFloatRow(&pixels[y * image.stride], image.format,
+                     info.bits_per_sample, image.xsize, info.num_color_channels,
+                     src_buf);
+          // convert to linear srgb
+          if (!c_transform.Run(0, src_buf, dst_buf, image.xsize)) {
+            return false;
+          }
+          // deinterleave channels
+          for (size_t x = 0; x < image.xsize; ++x) {
+            row0[x] = dst_buf[3 * x + 0];
+            row1[x] = dst_buf[3 * x + 1];
+            row2[x] = dst_buf[3 * x + 2];
+          }
         }
-        // deinterleave channels
-        float* row0 = &xyb_tmp[0];
-        float* row1 = &xyb_tmp[rowlen];
-        float* row2 = &xyb_tmp[2 * rowlen];
-        for (size_t x = 0; x < image.xsize; ++x) {
-          row0[x] = dst_buf[3 * x + 0];
-          row1[x] = dst_buf[3 * x + 1];
-          row2[x] = dst_buf[3 * x + 2];
-        }
-        // convert to xyb
-        LinearRGBRowToXYB(row0, row1, row2, premul_absorb.get(), image.xsize);
-        // scale xyb
-        ScaleXYBRow(row0, row1, row2, image.xsize);
-        // interleave channels
-        float* row_out = &xyb_tmp[3 * rowlen];
-        for (size_t x = 0; x < image.xsize; ++x) {
-          row_out[3 * x + 0] = row0[x];
-          row_out[3 * x + 1] = row1[x];
-          row_out[3 * x + 2] = row2[x];
-        }
+        // Fused LinearRGB -> XYB -> Scale -> Interleaved float output
+        LinearRGBRowToScaledInterleavedXYB(row0, row1, row2,
+                                           premul_absorb.get(), row_out,
+                                           image.xsize);
         // feed to jpegli as native endian floats
         JSAMPROW row[] = {reinterpret_cast<uint8_t*>(row_out)};
         jpegli_write_scanlines(&cinfo, row, 1);
@@ -535,14 +570,13 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
         jpegli_write_scanlines(&cinfo, row, 1);
       }
     } else {
-      row_bytes.resize(image.stride);
       if (cinfo.num_components == static_cast<int>(image.format.num_channels)) {
         for (size_t y = 0; y < info.ysize; ++y) {
-          memcpy(row_bytes.data(), pixels + y * image.stride, image.stride);
-          JSAMPROW row[] = {row_bytes.data()};
+          JSAMPROW row[] = {const_cast<uint8_t*>(pixels + y * image.stride)};
           jpegli_write_scanlines(&cinfo, row, 1);
         }
       } else {
+        row_bytes.resize(image.stride);
         for (size_t y = 0; y < info.ysize; ++y) {
           JPEGLI_RETURN_IF_ERROR(
               PackedImage::ValidateDataType(image.format.data_type));

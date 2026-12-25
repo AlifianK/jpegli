@@ -40,11 +40,17 @@ using hwy::HWY_NAMESPACE::Eq;
 using hwy::HWY_NAMESPACE::GetLane;
 using hwy::HWY_NAMESPACE::MaskFromVec;
 using hwy::HWY_NAMESPACE::Max;
+using hwy::HWY_NAMESPACE::Ne;
 using hwy::HWY_NAMESPACE::Not;
 using hwy::HWY_NAMESPACE::Or;
+using hwy::HWY_NAMESPACE::OrderedDemote2To;
+using hwy::HWY_NAMESPACE::RepartitionToNarrow;
 using hwy::HWY_NAMESPACE::ShiftRight;
 using hwy::HWY_NAMESPACE::Shl;
+using hwy::HWY_NAMESPACE::StoreMaskBits;
 using hwy::HWY_NAMESPACE::Sub;
+using hwy::HWY_NAMESPACE::VecFromMask;
+using hwy::HWY_NAMESPACE::Zero;
 
 using DI = HWY_FULL(int32_t);
 constexpr DI di;
@@ -167,7 +173,7 @@ void ComputeTokensForBlock(const T* block, int last_dc, int dc_ctx, int ac_ctx,
   Token* next_token = *tokens_ptr;
   int temp2;
   int temp;
-  temp = block[0] - last_dc;
+  temp = static_cast<int>(block[0]) - last_dc;
   if (temp == 0) {
     *next_token++ = Token(dc_ctx, 0, 0);
   } else {
@@ -180,6 +186,58 @@ void ComputeTokensForBlock(const T* block, int last_dc, int dc_ctx, int ac_ctx,
     int dc_mask = (1 << dc_nbits) - 1;
     *next_token++ = Token(dc_ctx, dc_nbits, temp2 & dc_mask);
   }
+#if HWY_TARGET != HWY_SCALAR
+  if constexpr (zig_zag_order && sizeof(T) == 2) {
+    const HWY_CAPPED(int16_t, 32) di16;
+    const RepartitionToNarrow<decltype(di16)> di8;
+    const size_t N = Lanes(di16);
+    const auto zero = Zero(di16);
+    uint8_t nz_bytes[8] = {};
+    const int16_t* b16 = reinterpret_cast<const int16_t*>(block);
+    for (size_t k = 0; k < DCTSIZE2; k += 2 * N) {
+      const auto v0 = LoadU(di16, b16 + k);
+      const auto v1 = LoadU(di16, b16 + k + N);
+      const auto m0 = VecFromMask(di16, Ne(v0, zero));
+      const auto m1 = VecFromMask(di16, Ne(v1, zero));
+      const auto packed = OrderedDemote2To(di8, m0, m1);
+      StoreMaskBits(di8, MaskFromVec(packed), nz_bytes + (k >> 3));
+    }
+    uint64_t sig_mask;
+    memcpy(&sig_mask, nz_bytes, sizeof(sig_mask));
+    sig_mask &= ~uint64_t{1};
+    if (sig_mask == 0) {
+      *next_token++ = Token(ac_ctx, 0, 0);
+    } else {
+      int prev_k = 0;
+      do {
+        int k = static_cast<int>(Num0BitsBelowLS1Bit_Nonzero(sig_mask));
+        sig_mask &= sig_mask - 1;
+        int r = k - prev_k - 1;
+        prev_k = k;
+        temp = b16[k];
+        if (temp < 0) {
+          temp = -temp;
+          temp2 = ~temp;
+        } else {
+          temp2 = temp;
+        }
+        while (r > 15) {
+          *next_token++ = Token(ac_ctx, 0xf0, 0);
+          r -= 16;
+        }
+        int ac_nbits = jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1;
+        int ac_mask = (1 << ac_nbits) - 1;
+        int symbol = (r << 4u) + ac_nbits;
+        *next_token++ = Token(ac_ctx, symbol, temp2 & ac_mask);
+      } while (sig_mask != 0);
+      if (prev_k < 63) {
+        *next_token++ = Token(ac_ctx, 0, 0);
+      }
+    }
+    *tokens_ptr = next_token;
+    return;
+  }
+#endif
   int num_nonzeros = NumNonZero8x8ExceptDC(block);
   for (int k = 1; k < 64; ++k) {
     if (num_nonzeros == 0) {

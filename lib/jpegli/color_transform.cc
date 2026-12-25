@@ -151,6 +151,23 @@ void RGBToYCbCr(float* row[kMaxComponents], size_t xsize) {
   ExtRGBToYCbCr<0, 1, 2>(row, xsize);
 }
 
+void RGBToYOnlyImpl(const float* JPEGLI_RESTRICT row_r,
+                    const float* JPEGLI_RESTRICT row_g,
+                    const float* JPEGLI_RESTRICT row_b,
+                    float* JPEGLI_RESTRICT row_y, size_t xsize) {
+  const HWY_CAPPED(float, 8) df;
+  const auto kR = Set(df, 0.299f);
+  const auto kG = Set(df, 0.587f);
+  const auto kB = Set(df, 0.114f);
+  for (size_t x = 0; x < xsize; x += Lanes(df)) {
+    const auto r = Load(df, row_r + x);
+    const auto g = Load(df, row_g + x);
+    const auto b = Load(df, row_b + x);
+    const auto y = Add(Mul(r, kR), Add(Mul(g, kG), Mul(b, kB)));
+    Store(y, df, row_y + x);
+  }
+}
+
 void BGRToYCbCr(float* row[kMaxComponents], size_t xsize) {
   ExtRGBToYCbCr<2, 1, 0>(row, xsize);
 }
@@ -194,6 +211,7 @@ HWY_EXPORT(YCbCrToBGRA);
 HWY_EXPORT(YCbCrToARGB);
 HWY_EXPORT(YCbCrToABGR);
 HWY_EXPORT(RGBToYCbCr);
+HWY_EXPORT(RGBToYOnlyImpl);
 HWY_EXPORT(BGRToYCbCr);
 HWY_EXPORT(ARGBToYCbCr);
 HWY_EXPORT(ABGRToYCbCr);
@@ -298,6 +316,13 @@ void RGBToABGR(float* row[kMaxComponents], size_t len) {
     row[3][i] = row[0][i];
     row[0][i] = kAlpha;
   }
+}
+
+void RGBToYOnly(const float* JPEGLI_RESTRICT row_r,
+                const float* JPEGLI_RESTRICT row_g,
+                const float* JPEGLI_RESTRICT row_b,
+                float* JPEGLI_RESTRICT row_y, size_t xsize) {
+  HWY_DYNAMIC_DISPATCH(RGBToYOnlyImpl)(row_r, row_g, row_b, row_y, xsize);
 }
 
 void ChooseColorTransform(j_compress_ptr cinfo) {

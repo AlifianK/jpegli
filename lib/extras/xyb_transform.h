@@ -26,6 +26,13 @@ void ComputePremulAbsorb(float intensity_target, float* premul_absorb);
 // interval with an affine transform.
 void ScaleXYBRow(float* row0, float* row1, float* row2, size_t xsize);
 
+// Fused LinearRGB -> XYB -> Scale -> Interleaved float output row.
+void LinearRGBRowToScaledInterleavedXYB(
+    const float* JPEGLI_RESTRICT row0, const float* JPEGLI_RESTRICT row1,
+    const float* JPEGLI_RESTRICT row2,
+    const float* JPEGLI_RESTRICT premul_absorb,
+    float* JPEGLI_RESTRICT row_out, size_t xsize);
+
 }  // namespace jpegli
 
 #endif  // JPEGLI_LIB_EXTRAS_XYB_TRANSFORM_H_

@@ -27,6 +27,7 @@ namespace HWY_NAMESPACE {
 using hwy::HWY_NAMESPACE::Add;
 using hwy::HWY_NAMESPACE::Mul;
 using hwy::HWY_NAMESPACE::MulAdd;
+using hwy::HWY_NAMESPACE::StoreInterleaved3;
 using hwy::HWY_NAMESPACE::Sub;
 using hwy::HWY_NAMESPACE::ZeroIfNegative;
 
@@ -103,6 +104,43 @@ void LinearRGBRowToXYB(float* JPEGLI_RESTRICT row0, float* JPEGLI_RESTRICT row1,
   }
 }
 
+void LinearRGBRowToScaledInterleavedXYB(
+    const float* JPEGLI_RESTRICT row0, const float* JPEGLI_RESTRICT row1,
+    const float* JPEGLI_RESTRICT row2,
+    const float* JPEGLI_RESTRICT premul_absorb,
+    float* JPEGLI_RESTRICT row_out, size_t xsize) {
+  const HWY_FULL(float) d;
+  const size_t N = Lanes(d);
+  const auto half = Set(d, 0.5f);
+  const auto off0 = Set(d, jpegli::cms::kScaledXYBOffset[0]);
+  const auto off1 = Set(d, jpegli::cms::kScaledXYBOffset[1]);
+  const auto off2 = Set(d, jpegli::cms::kScaledXYBOffset[2]);
+  const auto sc0 = Set(d, jpegli::cms::kScaledXYBScale[0]);
+  const auto sc1 = Set(d, jpegli::cms::kScaledXYBScale[1]);
+  const auto sc2 = Set(d, jpegli::cms::kScaledXYBScale[2]);
+  const auto cbrt_bias0 = Load(d, premul_absorb + 9 * N);
+  const auto cbrt_bias1 = Load(d, premul_absorb + 10 * N);
+  const auto cbrt_bias2 = Load(d, premul_absorb + 11 * N);
+  for (size_t x = 0; x < xsize; x += N) {
+    const auto r = Load(d, row0 + x);
+    const auto g = Load(d, row1 + x);
+    const auto b = Load(d, row2 + x);
+    auto mixed0 = Zero(d);
+    auto mixed1 = Zero(d);
+    auto mixed2 = Zero(d);
+    OpsinAbsorbance(r, g, b, premul_absorb, &mixed0, &mixed1, &mixed2);
+    mixed0 = CubeRootAndAdd(ZeroIfNegative(mixed0), cbrt_bias0);
+    mixed1 = CubeRootAndAdd(ZeroIfNegative(mixed1), cbrt_bias1);
+    mixed2 = CubeRootAndAdd(ZeroIfNegative(mixed2), cbrt_bias2);
+    const auto vx = Mul(half, Sub(mixed0, mixed1));
+    const auto vy = Mul(half, Add(mixed0, mixed1));
+    const auto sx = Mul(Add(vx, off0), sc0);
+    const auto sy = Mul(Add(vy, off1), sc1);
+    const auto sb = Mul(Add(Sub(mixed2, vy), off2), sc2);
+    StoreInterleaved3(sx, sy, sb, d, row_out + 3 * x);
+  }
+}
+
 void ComputePremulAbsorb(float intensity_target, float* premul_absorb) {
   const HWY_FULL(float) d;
   const size_t N = Lanes(d);
@@ -136,6 +174,16 @@ void LinearRGBRowToXYB(float* JPEGLI_RESTRICT row0, float* JPEGLI_RESTRICT row1,
                        size_t xsize) {
   HWY_DYNAMIC_DISPATCH(LinearRGBRowToXYB)
   (row0, row1, row2, premul_absorb, xsize);
+}
+
+HWY_EXPORT(LinearRGBRowToScaledInterleavedXYB);
+void LinearRGBRowToScaledInterleavedXYB(
+    const float* JPEGLI_RESTRICT row0, const float* JPEGLI_RESTRICT row1,
+    const float* JPEGLI_RESTRICT row2,
+    const float* JPEGLI_RESTRICT premul_absorb,
+    float* JPEGLI_RESTRICT row_out, size_t xsize) {
+  HWY_DYNAMIC_DISPATCH(LinearRGBRowToScaledInterleavedXYB)
+  (row0, row1, row2, premul_absorb, row_out, xsize);
 }
 
 HWY_EXPORT(ComputePremulAbsorb);

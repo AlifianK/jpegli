@@ -1198,23 +1198,69 @@ JDIMENSION jpegli_write_scanlines(j_compress_ptr cinfo, JSAMPARRAY scanlines,
   }
   float* rows[jpegli::kMaxComponents];
   const bool snapshot_rgb = m->input_rgb[0].HasData();
+  const bool sharpyuv_direct_rgb =
+      snapshot_rgb && cinfo->smoothing_factor == 0 &&
+      cinfo->input_components == 3 && cinfo->num_components == 3;
   for (size_t i = input_lag; i < num_lines; ++i) {
-    jpegli::ReadInputRow(cinfo, scanlines[i], rows);
-    if (snapshot_rgb) {
-      size_t row_idx = m->next_input_row - 1;
-      size_t img_w = cinfo->image_width;
-      size_t pad_w = m->xsize_blocks * DCTSIZE;
+    if (sharpyuv_direct_rgb) {
+      const size_t row_idx = m->next_input_row;
+      const size_t img_w = cinfo->image_width;
+      const size_t pad_w = m->xsize_blocks * DCTSIZE;
+      float* rgb_rows[jpegli::kMaxComponents];
       for (int c = 0; c < 3; ++c) {
-        float* rgb_row = m->input_rgb[c].Row(row_idx);
-        memcpy(rgb_row, rows[c], img_w * sizeof(float));
-        float last = rgb_row[img_w - 1];
+        rgb_rows[c] = m->input_rgb[c].Row(row_idx);
+      }
+      ++m->next_input_row;
+      if (scanlines[i] == nullptr) {
+        for (int c = 0; c < 3; ++c) {
+          memset(rgb_rows[c], 0, img_w * sizeof(float));
+        }
+      } else {
+        (*m->input_method)(scanlines[i], img_w, rgb_rows);
+      }
+      for (int c = 0; c < 3; ++c) {
+        float last = rgb_rows[c][img_w - 1];
         for (size_t x = img_w; x < pad_w; ++x) {
-          rgb_row[x] = last;
+          rgb_rows[c][x] = last;
         }
       }
+      float* y_row = m->input_buffer[0].Row(row_idx);
+      jpegli::RGBToYOnly(rgb_rows[0], rgb_rows[1], rgb_rows[2], y_row, img_w);
+      float last_y = y_row[img_w - 1];
+      for (size_t x = img_w; x <= pad_w; ++x) {
+        y_row[x] = last_y;
+      }
+      y_row[-1] = y_row[0];
+      if (m->next_input_row == cinfo->image_height) {
+        size_t num_rows = m->ysize_blocks * DCTSIZE - cinfo->image_height;
+        for (size_t r = 0; r < num_rows; ++r) {
+          float* dest_y = m->input_buffer[0].Row(m->next_input_row) - 1;
+          memcpy(dest_y, y_row - 1, (pad_w + 2) * sizeof(float));
+          for (int c = 0; c < 3; ++c) {
+            memcpy(m->input_rgb[c].Row(m->next_input_row), rgb_rows[c],
+                   pad_w * sizeof(float));
+          }
+          ++m->next_input_row;
+        }
+      }
+    } else {
+      jpegli::ReadInputRow(cinfo, scanlines[i], rows);
+      if (snapshot_rgb) {
+        size_t row_idx = m->next_input_row - 1;
+        size_t img_w = cinfo->image_width;
+        size_t pad_w = m->xsize_blocks * DCTSIZE;
+        for (int c = 0; c < 3; ++c) {
+          float* rgb_row = m->input_rgb[c].Row(row_idx);
+          memcpy(rgb_row, rows[c], img_w * sizeof(float));
+          float last = rgb_row[img_w - 1];
+          for (size_t x = img_w; x < pad_w; ++x) {
+            rgb_row[x] = last;
+          }
+        }
+      }
+      (*m->color_transform)(rows, cinfo->image_width);
+      jpegli::PadInputBuffer(cinfo, rows);
     }
-    (*m->color_transform)(rows, cinfo->image_width);
-    jpegli::PadInputBuffer(cinfo, rows);
     jpegli::ProcessiMCURows(cinfo);
     if (!jpegli::EmptyBitWriterBuffer(&m->bw)) {
       break;

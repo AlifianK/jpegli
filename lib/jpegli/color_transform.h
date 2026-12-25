@@ -16,6 +16,11 @@ void ChooseColorTransform(j_compress_ptr cinfo);
 
 void ChooseColorTransform(j_decompress_ptr cinfo);
 
+void RGBToYOnly(const float* JPEGLI_RESTRICT row_r,
+                const float* JPEGLI_RESTRICT row_g,
+                const float* JPEGLI_RESTRICT row_b,
+                float* JPEGLI_RESTRICT row_y, size_t xsize);
+
 }  // namespace jpegli
 
 #endif  // JPEGLI_LIB_JPEGLI_COLOR_TRANSFORM_H_

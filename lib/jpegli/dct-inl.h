@@ -30,15 +30,22 @@ namespace {
 // These templates are not found via ADL.
 using hwy::HWY_NAMESPACE::Abs;
 using hwy::HWY_NAMESPACE::Add;
+using hwy::HWY_NAMESPACE::BitCast;
+using hwy::HWY_NAMESPACE::ConvertTo;
 using hwy::HWY_NAMESPACE::DemoteTo;
 using hwy::HWY_NAMESPACE::Ge;
+using hwy::HWY_NAMESPACE::GetLane;
 using hwy::HWY_NAMESPACE::Half;
 using hwy::HWY_NAMESPACE::IfThenElseZero;
 using hwy::HWY_NAMESPACE::Mul;
 using hwy::HWY_NAMESPACE::MulAdd;
+using hwy::HWY_NAMESPACE::Or;
+using hwy::HWY_NAMESPACE::OrderedDemote2To;
 using hwy::HWY_NAMESPACE::Rebind;
 using hwy::HWY_NAMESPACE::Round;
 using hwy::HWY_NAMESPACE::Sub;
+using hwy::HWY_NAMESPACE::SwapAdjacentBlocks;
+using hwy::HWY_NAMESPACE::TableLookupBytesOr0;
 using hwy::HWY_NAMESPACE::Vec;
 
 template <size_t N>
@@ -241,6 +248,235 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
   }
 }
 
+#if HWY_CAP_GE256
+template <class V>
+JPEGLI_INLINE void DCT1D4Regs(V& x0, V& x1, V& x2, V& x3, const V sqrt2) {
+  const HWY_CAPPED(float, 8) d8;
+  const V c0 = Add(x0, x3);
+  const V c1 = Add(x1, x2);
+  const V e0 = Add(c0, c1);
+  const V e1 = Sub(c0, c1);
+  const V d0 = Mul(Sub(x0, x3), Set(d8, WcMultipliers<4>::kMultipliers[0]));
+  const V d1 = Mul(Sub(x1, x2), Set(d8, WcMultipliers<4>::kMultipliers[1]));
+  const V f0 = MulAdd(Add(d0, d1), sqrt2, Sub(d0, d1));
+  const V f1 = Sub(d0, d1);
+  x0 = e0;
+  x1 = f0;
+  x2 = e1;
+  x3 = f1;
+}
+
+template <class V>
+JPEGLI_INLINE void DCT1D8Regs(V& v0, V& v1, V& v2, V& v3, V& v4, V& v5, V& v6,
+                              V& v7) {
+  const HWY_CAPPED(float, 8) d8;
+  const V sqrt2 = Set(d8, 1.41421356237f);
+  V a0 = Add(v0, v7);
+  V a1 = Add(v1, v6);
+  V a2 = Add(v2, v5);
+  V a3 = Add(v3, v4);
+  V b0 = Mul(Sub(v0, v7), Set(d8, WcMultipliers<8>::kMultipliers[0]));
+  V b1 = Mul(Sub(v1, v6), Set(d8, WcMultipliers<8>::kMultipliers[1]));
+  V b2 = Mul(Sub(v2, v5), Set(d8, WcMultipliers<8>::kMultipliers[2]));
+  V b3 = Mul(Sub(v3, v4), Set(d8, WcMultipliers<8>::kMultipliers[3]));
+  DCT1D4Regs(a0, a1, a2, a3, sqrt2);
+  DCT1D4Regs(b0, b1, b2, b3, sqrt2);
+  b0 = MulAdd(b0, sqrt2, b1);
+  b1 = Add(b1, b2);
+  b2 = Add(b2, b3);
+  v0 = a0;
+  v1 = b0;
+  v2 = a1;
+  v3 = b1;
+  v4 = a2;
+  v5 = b2;
+  v6 = a3;
+  v7 = b3;
+}
+
+template <class V>
+JPEGLI_INLINE void Transpose8x8Regs(V& i0, V& i1, V& i2, V& i3, V& i4, V& i5,
+                                    V& i6, V& i7) {
+  const HWY_CAPPED(float, 8) d;
+  const V q0 = InterleaveLower(d, i0, i2);
+  const V q1 = InterleaveLower(d, i1, i3);
+  const V q2 = InterleaveUpper(d, i0, i2);
+  const V q3 = InterleaveUpper(d, i1, i3);
+  const V q4 = InterleaveLower(d, i4, i6);
+  const V q5 = InterleaveLower(d, i5, i7);
+  const V q6 = InterleaveUpper(d, i4, i6);
+  const V q7 = InterleaveUpper(d, i5, i7);
+
+  const V r0 = InterleaveLower(d, q0, q1);
+  const V r1 = InterleaveUpper(d, q0, q1);
+  const V r2 = InterleaveLower(d, q2, q3);
+  const V r3 = InterleaveUpper(d, q2, q3);
+  const V r4 = InterleaveLower(d, q4, q5);
+  const V r5 = InterleaveUpper(d, q4, q5);
+  const V r6 = InterleaveLower(d, q6, q7);
+  const V r7 = InterleaveUpper(d, q6, q7);
+
+  i0 = ConcatLowerLower(d, r4, r0);
+  i1 = ConcatLowerLower(d, r5, r1);
+  i2 = ConcatLowerLower(d, r6, r2);
+  i3 = ConcatLowerLower(d, r7, r3);
+  i4 = ConcatUpperUpper(d, r4, r0);
+  i5 = ConcatUpperUpper(d, r5, r1);
+  i6 = ConcatUpperUpper(d, r6, r2);
+  i7 = ConcatUpperUpper(d, r7, r3);
+}
+
+template <class V, class VI>
+JPEGLI_INLINE VI QuantizeRow8(const V dct_row, const float* JPEGLI_RESTRICT qmc,
+                              const V aq_mul,
+                              const float* JPEGLI_RESTRICT zero_bias_offset,
+                              const float* JPEGLI_RESTRICT zero_bias_mul) {
+  const HWY_CAPPED(float, 8) d8;
+  const HWY_CAPPED(int32_t, 8) di32;
+  const V qval = Mul(dct_row, Load(d8, qmc));
+  const V threshold =
+      Add(Load(d8, zero_bias_offset), Mul(Load(d8, zero_bias_mul), aq_mul));
+  const auto nzero_mask = Ge(Abs(qval), threshold);
+  return ConvertTo(di32, IfThenElseZero(nzero_mask, Round(qval)));
+}
+
+JPEGLI_INLINE void ZigZagStore16x4(
+    const Vec<HWY_CAPPED(int32_t, 8)>& q0,
+    const Vec<HWY_CAPPED(int32_t, 8)>& q1,
+    const Vec<HWY_CAPPED(int32_t, 8)>& q2,
+    const Vec<HWY_CAPPED(int32_t, 8)>& q3,
+    const Vec<HWY_CAPPED(int32_t, 8)>& q4,
+    const Vec<HWY_CAPPED(int32_t, 8)>& q5,
+    const Vec<HWY_CAPPED(int32_t, 8)>& q6,
+    const Vec<HWY_CAPPED(int32_t, 8)>& q7, int16_t* JPEGLI_RESTRICT out) {
+  const HWY_CAPPED(int16_t, 16) di16;
+  const HWY_CAPPED(int8_t, 32) di8;
+  const auto p0 = BitCast(di8, OrderedDemote2To(di16, q0, q1));
+  const auto p1 = BitCast(di8, OrderedDemote2To(di16, q2, q3));
+  const auto p2 = BitCast(di8, OrderedDemote2To(di16, q4, q5));
+  const auto p3 = BitCast(di8, OrderedDemote2To(di16, q6, q7));
+  const auto p0s = SwapAdjacentBlocks(p0);
+  const auto p1s = SwapAdjacentBlocks(p1);
+  const auto p2s = SwapAdjacentBlocks(p2);
+  const auto p3s = SwapAdjacentBlocks(p3);
+
+  // Per-lane byte shuffle masks mapping row pairs p_j=[r_{2j}|r_{2j+1}] and
+  // p_js=[r_{2j+1}|r_{2j}] into the 4 zigzag output vectors (64 int16_t).
+  HWY_ALIGN static constexpr int8_t kM0_p0[32] = {
+      0,  1,  2,  3,  -1, -1, -1, -1, -1, -1, 4,  5,  6,  7,  -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 6,  7,  -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM0_p0s[32] = {
+      -1, -1, -1, -1, 0,  1,  -1, -1, 2,  3,  -1, -1, -1, -1, 4,  5,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 8,  9,  10, 11};
+  HWY_ALIGN static constexpr int8_t kM0_p1[32] = {
+      -1, -1, -1, -1, -1, -1, 0,  1,  -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, 0,  1,  -1, -1, 2,  3,  -1, -1, -1, -1, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM0_p1s[32] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      2,  3,  -1, -1, -1, -1, -1, -1, 4,  5,  -1, -1, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM0_p2s[32] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, 0,  1,  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+
+  HWY_ALIGN static constexpr int8_t kM1_p0[32] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, 10, 11, -1, -1, -1, -1, 12, 13, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM1_p0s[32] = {
+      8,  9,  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM1_p1[32] = {
+      -1, -1, 6,  7,  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      6,  7,  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 8,  9};
+  HWY_ALIGN static constexpr int8_t kM1_p1s[32] = {
+      -1, -1, -1, -1, 4,  5,  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, 8,  9,  -1, -1, -1, -1, -1, -1, -1, -1, 10, 11, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM1_p2[32] = {
+      -1, -1, -1, -1, -1, -1, 2,  3,  -1, -1, -1, -1, -1, -1, 4,  5,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM1_p2s[32] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, 0,  1,  -1, -1, 2,  3,  -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM1_p3[32] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0,  1,  -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+
+  HWY_ALIGN static constexpr int8_t kM2_p0[32] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM2_p1[32] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      10, 11, -1, -1, -1, -1, -1, -1, 12, 13, -1, -1, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM2_p1s[32] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, 12, 13, -1, -1, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM2_p2[32] = {
+      6,  7,  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 8,  9,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 8,  9,  -1, -1};
+  HWY_ALIGN static constexpr int8_t kM2_p2s[32] = {
+      -1, -1, 4,  5,  -1, -1, -1, -1, -1, -1, -1, -1, 6,  7,  -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 10, 11, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM2_p3[32] = {
+      -1, -1, -1, -1, 2,  3,  -1, -1, -1, -1, 4,  5,  -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM2_p3s[32] = {
+      -1, -1, -1, -1, -1, -1, 0,  1,  2,  3,  -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 6,  7};
+
+  HWY_ALIGN static constexpr int8_t kM3_p1s[32] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 14, 15, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM3_p2[32] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, 12, 13, -1, -1, 14, 15, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, 14, 15, -1, -1, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM3_p2s[32] = {
+      -1, -1, -1, -1, -1, -1, 10, 11, -1, -1, -1, -1, -1, -1, 12, 13,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+  HWY_ALIGN static constexpr int8_t kM3_p3[32] = {
+      -1, -1, -1, -1, 8,  9,  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, 8,  9,  10, 11, -1, -1, -1, -1, -1, -1, 12, 13, 14, 15};
+  HWY_ALIGN static constexpr int8_t kM3_p3s[32] = {
+      4,  5,  6,  7,  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      10, 11, -1, -1, -1, -1, 12, 13, -1, -1, 14, 15, -1, -1, -1, -1};
+
+  const auto z0 = Or(
+      Or(Or(TableLookupBytesOr0(p0, Load(di8, kM0_p0)),
+            TableLookupBytesOr0(p0s, Load(di8, kM0_p0s))),
+         Or(TableLookupBytesOr0(p1, Load(di8, kM0_p1)),
+            TableLookupBytesOr0(p1s, Load(di8, kM0_p1s)))),
+      TableLookupBytesOr0(p2s, Load(di8, kM0_p2s)));
+
+  const auto z1 = Or(
+      Or(Or(TableLookupBytesOr0(p0, Load(di8, kM1_p0)),
+            TableLookupBytesOr0(p0s, Load(di8, kM1_p0s))),
+         Or(TableLookupBytesOr0(p1, Load(di8, kM1_p1)),
+            TableLookupBytesOr0(p1s, Load(di8, kM1_p1s)))),
+      Or(Or(TableLookupBytesOr0(p2, Load(di8, kM1_p2)),
+            TableLookupBytesOr0(p2s, Load(di8, kM1_p2s))),
+         TableLookupBytesOr0(p3, Load(di8, kM1_p3))));
+
+  const auto z2 = Or(
+      Or(Or(TableLookupBytesOr0(p0, Load(di8, kM2_p0)),
+            TableLookupBytesOr0(p1, Load(di8, kM2_p1))),
+         Or(TableLookupBytesOr0(p1s, Load(di8, kM2_p1s)),
+            TableLookupBytesOr0(p2, Load(di8, kM2_p2)))),
+      Or(Or(TableLookupBytesOr0(p2s, Load(di8, kM2_p2s)),
+            TableLookupBytesOr0(p3, Load(di8, kM2_p3))),
+         TableLookupBytesOr0(p3s, Load(di8, kM2_p3s))));
+
+  const auto z3 = Or(
+      Or(Or(TableLookupBytesOr0(p1s, Load(di8, kM3_p1s)),
+            TableLookupBytesOr0(p2, Load(di8, kM3_p2))),
+         Or(TableLookupBytesOr0(p2s, Load(di8, kM3_p2s)),
+            TableLookupBytesOr0(p3, Load(di8, kM3_p3)))),
+      TableLookupBytesOr0(p3s, Load(di8, kM3_p3s)));
+
+  StoreU(BitCast(di16, z0), di16, out);
+  StoreU(BitCast(di16, z1), di16, out + 16);
+  StoreU(BitCast(di16, z2), di16, out + 32);
+  StoreU(BitCast(di16, z3), di16, out + 48);
+}
+#endif
+
 template <typename T>
 void ComputeCoefficientBlock(const float* JPEGLI_RESTRICT pixels, size_t stride,
                              const float* JPEGLI_RESTRICT qmc,
@@ -248,6 +484,87 @@ void ComputeCoefficientBlock(const float* JPEGLI_RESTRICT pixels, size_t stride,
                              const float* zero_bias_offset,
                              const float* zero_bias_mul,
                              float* JPEGLI_RESTRICT tmp, T* block) {
+#if HWY_CAP_GE256
+  const HWY_CAPPED(float, 8) d8;
+  auto v0 = LoadU(d8, pixels + 0 * stride);
+  auto v1 = LoadU(d8, pixels + 1 * stride);
+  auto v2 = LoadU(d8, pixels + 2 * stride);
+  auto v3 = LoadU(d8, pixels + 3 * stride);
+  auto v4 = LoadU(d8, pixels + 4 * stride);
+  auto v5 = LoadU(d8, pixels + 5 * stride);
+  auto v6 = LoadU(d8, pixels + 6 * stride);
+  auto v7 = LoadU(d8, pixels + 7 * stride);
+  DCT1D8Regs(v0, v1, v2, v3, v4, v5, v6, v7);
+  Transpose8x8Regs(v0, v1, v2, v3, v4, v5, v6, v7);
+  DCT1D8Regs(v0, v1, v2, v3, v4, v5, v6, v7);
+  Transpose8x8Regs(v0, v1, v2, v3, v4, v5, v6, v7);
+  const auto inv64 = Set(d8, 1.0f / 64.0f);
+  v0 = Mul(v0, inv64);
+  v1 = Mul(v1, inv64);
+  v2 = Mul(v2, inv64);
+  v3 = Mul(v3, inv64);
+  v4 = Mul(v4, inv64);
+  v5 = Mul(v5, inv64);
+  v6 = Mul(v6, inv64);
+  v7 = Mul(v7, inv64);
+  const float dc0 = GetLane(v0);
+  const auto aq_mul = Set(d8, aq_strength);
+  const HWY_CAPPED(int32_t, 8) di32;
+  using VI = Vec<decltype(di32)>;
+  const VI q0 = QuantizeRow8<decltype(v0), VI>(v0, qmc + 0, aq_mul,
+                                               zero_bias_offset + 0,
+                                               zero_bias_mul + 0);
+  const VI q1 = QuantizeRow8<decltype(v1), VI>(v1, qmc + 8, aq_mul,
+                                               zero_bias_offset + 8,
+                                               zero_bias_mul + 8);
+  const VI q2 = QuantizeRow8<decltype(v2), VI>(v2, qmc + 16, aq_mul,
+                                               zero_bias_offset + 16,
+                                               zero_bias_mul + 16);
+  const VI q3 = QuantizeRow8<decltype(v3), VI>(v3, qmc + 24, aq_mul,
+                                               zero_bias_offset + 24,
+                                               zero_bias_mul + 24);
+  const VI q4 = QuantizeRow8<decltype(v4), VI>(v4, qmc + 32, aq_mul,
+                                               zero_bias_offset + 32,
+                                               zero_bias_mul + 32);
+  const VI q5 = QuantizeRow8<decltype(v5), VI>(v5, qmc + 40, aq_mul,
+                                               zero_bias_offset + 40,
+                                               zero_bias_mul + 40);
+  const VI q6 = QuantizeRow8<decltype(v6), VI>(v6, qmc + 48, aq_mul,
+                                               zero_bias_offset + 48,
+                                               zero_bias_mul + 48);
+  const VI q7 = QuantizeRow8<decltype(v7), VI>(v7, qmc + 56, aq_mul,
+                                               zero_bias_offset + 56,
+                                               zero_bias_mul + 56);
+  if constexpr (sizeof(T) == 4) {
+    Store(q0, di32, reinterpret_cast<int32_t*>(block) + 0);
+    Store(q1, di32, reinterpret_cast<int32_t*>(block) + 8);
+    Store(q2, di32, reinterpret_cast<int32_t*>(block) + 16);
+    Store(q3, di32, reinterpret_cast<int32_t*>(block) + 24);
+    Store(q4, di32, reinterpret_cast<int32_t*>(block) + 32);
+    Store(q5, di32, reinterpret_cast<int32_t*>(block) + 40);
+    Store(q6, di32, reinterpret_cast<int32_t*>(block) + 48);
+    Store(q7, di32, reinterpret_cast<int32_t*>(block) + 56);
+  } else {
+    const HWY_CAPPED(int16_t, 16) di16;
+    StoreU(OrderedDemote2To(di16, q0, q1), di16,
+           reinterpret_cast<int16_t*>(block) + 0);
+    StoreU(OrderedDemote2To(di16, q2, q3), di16,
+           reinterpret_cast<int16_t*>(block) + 16);
+    StoreU(OrderedDemote2To(di16, q4, q5), di16,
+           reinterpret_cast<int16_t*>(block) + 32);
+    StoreU(OrderedDemote2To(di16, q6, q7), di16,
+           reinterpret_cast<int16_t*>(block) + 48);
+  }
+  // Center DC values around zero.
+  static constexpr float kDCBias = 128.0f;
+  const float dc = (dc0 - kDCBias) * qmc[0];
+  float dc_threshold = zero_bias_offset[0] + aq_strength * zero_bias_mul[0];
+  if (std::abs(dc - last_dc_coeff) < dc_threshold) {
+    block[0] = last_dc_coeff;
+  } else {
+    block[0] = std::round(dc);
+  }
+#else
   float* JPEGLI_RESTRICT dct = tmp;
   float* JPEGLI_RESTRICT scratch_space = tmp + DCTSIZE2;
   TransformFromPixels(pixels, stride, dct, scratch_space);
@@ -261,6 +578,88 @@ void ComputeCoefficientBlock(const float* JPEGLI_RESTRICT pixels, size_t stride,
   } else {
     block[0] = std::round(dc);
   }
+#endif
+}
+
+JPEGLI_INLINE int16_t ComputeCoefficientBlockZigZag16(
+    const float* JPEGLI_RESTRICT pixels, size_t stride,
+    const float* JPEGLI_RESTRICT qmc, int16_t last_dc_coeff, float aq_strength,
+    const float* zero_bias_offset, const float* zero_bias_mul,
+    float* JPEGLI_RESTRICT tmp, int32_t* JPEGLI_RESTRICT block_tmp,
+    int16_t* JPEGLI_RESTRICT cblock) {
+#if HWY_CAP_GE256
+  (void)tmp;
+  (void)block_tmp;
+  const HWY_CAPPED(float, 8) d8;
+  auto v0 = LoadU(d8, pixels + 0 * stride);
+  auto v1 = LoadU(d8, pixels + 1 * stride);
+  auto v2 = LoadU(d8, pixels + 2 * stride);
+  auto v3 = LoadU(d8, pixels + 3 * stride);
+  auto v4 = LoadU(d8, pixels + 4 * stride);
+  auto v5 = LoadU(d8, pixels + 5 * stride);
+  auto v6 = LoadU(d8, pixels + 6 * stride);
+  auto v7 = LoadU(d8, pixels + 7 * stride);
+  DCT1D8Regs(v0, v1, v2, v3, v4, v5, v6, v7);
+  Transpose8x8Regs(v0, v1, v2, v3, v4, v5, v6, v7);
+  DCT1D8Regs(v0, v1, v2, v3, v4, v5, v6, v7);
+  Transpose8x8Regs(v0, v1, v2, v3, v4, v5, v6, v7);
+  const auto inv64 = Set(d8, 1.0f / 64.0f);
+  v0 = Mul(v0, inv64);
+  v1 = Mul(v1, inv64);
+  v2 = Mul(v2, inv64);
+  v3 = Mul(v3, inv64);
+  v4 = Mul(v4, inv64);
+  v5 = Mul(v5, inv64);
+  v6 = Mul(v6, inv64);
+  v7 = Mul(v7, inv64);
+  const float dc0 = GetLane(v0);
+  const auto aq_mul = Set(d8, aq_strength);
+  const HWY_CAPPED(int32_t, 8) di32;
+  using VI = Vec<decltype(di32)>;
+  const VI q0 = QuantizeRow8<decltype(v0), VI>(v0, qmc + 0, aq_mul,
+                                               zero_bias_offset + 0,
+                                               zero_bias_mul + 0);
+  const VI q1 = QuantizeRow8<decltype(v1), VI>(v1, qmc + 8, aq_mul,
+                                               zero_bias_offset + 8,
+                                               zero_bias_mul + 8);
+  const VI q2 = QuantizeRow8<decltype(v2), VI>(v2, qmc + 16, aq_mul,
+                                               zero_bias_offset + 16,
+                                               zero_bias_mul + 16);
+  const VI q3 = QuantizeRow8<decltype(v3), VI>(v3, qmc + 24, aq_mul,
+                                               zero_bias_offset + 24,
+                                               zero_bias_mul + 24);
+  const VI q4 = QuantizeRow8<decltype(v4), VI>(v4, qmc + 32, aq_mul,
+                                               zero_bias_offset + 32,
+                                               zero_bias_mul + 32);
+  const VI q5 = QuantizeRow8<decltype(v5), VI>(v5, qmc + 40, aq_mul,
+                                               zero_bias_offset + 40,
+                                               zero_bias_mul + 40);
+  const VI q6 = QuantizeRow8<decltype(v6), VI>(v6, qmc + 48, aq_mul,
+                                               zero_bias_offset + 48,
+                                               zero_bias_mul + 48);
+  const VI q7 = QuantizeRow8<decltype(v7), VI>(v7, qmc + 56, aq_mul,
+                                               zero_bias_offset + 56,
+                                               zero_bias_mul + 56);
+  ZigZagStore16x4(q0, q1, q2, q3, q4, q5, q6, q7, cblock);
+  static constexpr float kDCBias = 128.0f;
+  const float dc = (dc0 - kDCBias) * qmc[0];
+  float dc_threshold = zero_bias_offset[0] + aq_strength * zero_bias_mul[0];
+  int16_t dc_val;
+  if (std::abs(dc - last_dc_coeff) < dc_threshold) {
+    dc_val = last_dc_coeff;
+  } else {
+    dc_val = static_cast<int16_t>(std::round(dc));
+  }
+  cblock[0] = dc_val;
+  return dc_val;
+#else
+  ComputeCoefficientBlock(pixels, stride, qmc, last_dc_coeff, aq_strength,
+                          zero_bias_offset, zero_bias_mul, tmp, block_tmp);
+  for (int k = 0; k < DCTSIZE2; ++k) {
+    cblock[k] = block_tmp[kJPEGNaturalOrder[k]];
+  }
+  return cblock[0];
+#endif
 }
 
 // NOLINTNEXTLINE(google-readability-namespace-comments)

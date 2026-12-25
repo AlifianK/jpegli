@@ -317,18 +317,74 @@ JPEGLI_INLINE void EmitMarker(JpegBitWriter* bw, int marker) {
   bw->data[bw->pos++] = marker;
 }
 
+JPEGLI_INLINE void DischargeLocal(uint64_t put_buffer,
+                                  uint8_t* JPEGLI_RESTRICT data, size_t& pos) {
+  if (JPEGLI_UNLIKELY(HasZeroByte(~put_buffer) != 0)) {
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      uint8_t b = static_cast<uint8_t>((put_buffer >> shift) & 0xFF);
+      data[pos++] = b;
+      if (b == 0xFF) data[pos++] = 0;
+    }
+  } else {
+    StoreBE64(put_buffer, data + pos);
+    pos += 8;
+  }
+}
+
+JPEGLI_INLINE void WriteBitsLocal(uint64_t& put_buffer, int& free_bits,
+                                  uint8_t* JPEGLI_RESTRICT data, size_t& pos,
+                                  bool& healthy, int nbits, uint64_t bits) {
+  if (JPEGLI_UNLIKELY(nbits == 0)) {
+    healthy = false;
+    return;
+  }
+  free_bits -= nbits;
+  if (JPEGLI_UNLIKELY(free_bits < 0)) {
+    put_buffer <<= (free_bits + nbits);
+    put_buffer |= (bits >> -free_bits);
+    DischargeLocal(put_buffer, data, pos);
+    free_bits += 64;
+    put_buffer = nbits;
+  }
+  put_buffer <<= nbits;
+  put_buffer |= bits;
+}
+
+JPEGLI_INLINE void WriteBitsNonZeroLocal(uint64_t& put_buffer, int& free_bits,
+                                         uint8_t* JPEGLI_RESTRICT data,
+                                         size_t& pos, int nbits,
+                                         uint64_t bits) {
+  free_bits -= nbits;
+  if (JPEGLI_UNLIKELY(free_bits < 0)) {
+    put_buffer <<= (free_bits + nbits);
+    put_buffer |= (bits >> -free_bits);
+    DischargeLocal(put_buffer, data, pos);
+    free_bits += 64;
+    put_buffer = nbits;
+  }
+  put_buffer <<= nbits;
+  put_buffer |= bits;
+}
+
 void WriteTokens(j_compress_ptr cinfo, int scan_index, JpegBitWriter* bw) {
   jpeg_comp_master* m = cinfo->master;
-  HuffmanCodeTable* coding_tables = &m->coding_tables[0];
+  const HuffmanCodeTable* coding_tables = &m->coding_tables[0];
   int next_restart_marker = 0;
   const ScanTokenInfo& sti = m->scan_token_info[scan_index];
+  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
+  const bool single_context =
+      (scan_info->Ss > 0 && scan_info->Ah == 0);
+  const HuffmanCodeTable* single_code =
+      single_context
+          ? &coding_tables[m->context_map[m->ac_ctx_offset[scan_index]]]
+          : nullptr;
   size_t num_token_arrays = m->cur_token_array + 1;
   size_t total_tokens = 0;
   size_t restart_idx = 0;
   size_t next_restart = sti.restarts[restart_idx];
-  uint8_t* context_map = m->context_map;
+  const uint8_t* context_map = m->context_map;
   for (size_t ta = 0; ta < num_token_arrays; ++ta) {
-    Token* tokens = m->token_arrays[ta].tokens;
+    const Token* tokens = m->token_arrays[ta].tokens;
     size_t num_tokens = m->token_arrays[ta].num_tokens;
     if (sti.token_offset < total_tokens + num_tokens &&
         total_tokens < sti.token_offset + sti.num_tokens) {
@@ -336,28 +392,69 @@ void WriteTokens(j_compress_ptr cinfo, int scan_index, JpegBitWriter* bw) {
           total_tokens < sti.token_offset ? sti.token_offset - total_tokens : 0;
       size_t end_ix = std::min(sti.token_offset + sti.num_tokens - total_tokens,
                                num_tokens);
-      size_t cycle_len = bw->len / 8;
+      const size_t cycle_len = bw->len / 8;
       size_t next_cycle = cycle_len;
-      for (size_t i = start_ix; i < end_ix; ++i) {
-        if (total_tokens + i == next_restart) {
+      uint64_t put_buffer = bw->put_buffer;
+      int free_bits = bw->free_bits;
+      size_t pos = bw->pos;
+      uint8_t* data = bw->data;
+      bool healthy = bw->healthy;
+      size_t i = start_ix;
+      while (i < end_ix) {
+        if (JPEGLI_UNLIKELY(total_tokens + i == next_restart)) {
+          bw->put_buffer = put_buffer;
+          bw->free_bits = free_bits;
+          bw->pos = pos;
+          bw->healthy = healthy;
           JumpToByteBoundary(bw);
           EmitMarker(bw, 0xD0 + next_restart_marker);
-          next_restart_marker += 1;
-          next_restart_marker &= 0x7;
+          next_restart_marker = (next_restart_marker + 1) & 0x7;
           next_restart = sti.restarts[++restart_idx];
+          put_buffer = bw->put_buffer;
+          free_bits = bw->free_bits;
+          pos = bw->pos;
         }
-        Token t = tokens[i];
-        const HuffmanCodeTable* code = &coding_tables[context_map[t.context]];
-        WriteBits(bw, code->depth[t.symbol], code->code[t.symbol] | t.bits);
-        if (--next_cycle == 0) {
+        size_t chunk_end = std::min(end_ix, i + next_cycle);
+        if (next_restart > total_tokens + i) {
+          chunk_end = std::min(chunk_end, next_restart - total_tokens);
+        }
+        next_cycle -= (chunk_end - i);
+        if (single_context) {
+          const int* depths = single_code->depth;
+          const int* codes = single_code->code;
+          for (; i < chunk_end; ++i) {
+            Token t = tokens[i];
+            WriteBitsLocal(put_buffer, free_bits, data, pos, healthy,
+                           depths[t.symbol], codes[t.symbol] | t.bits);
+          }
+        } else {
+          for (; i < chunk_end; ++i) {
+            Token t = tokens[i];
+            const HuffmanCodeTable* code =
+                &coding_tables[context_map[t.context]];
+            WriteBitsLocal(put_buffer, free_bits, data, pos, healthy,
+                           code->depth[t.symbol],
+                           code->code[t.symbol] | t.bits);
+          }
+        }
+        if (next_cycle == 0) {
+          bw->put_buffer = put_buffer;
+          bw->free_bits = free_bits;
+          bw->pos = pos;
+          bw->healthy = healthy;
           if (!EmptyBitWriterBuffer(bw)) {
             JPEGLI_ERROR(
                 "Output suspension is not supported in "
                 "finish_compress");
           }
+          pos = bw->pos;
           next_cycle = cycle_len;
         }
       }
+      bw->put_buffer = put_buffer;
+      bw->free_bits = free_bits;
+      bw->pos = pos;
+      bw->healthy = healthy;
     }
     total_tokens += num_tokens;
   }
@@ -369,43 +466,96 @@ void WriteACRefinementTokens(j_compress_ptr cinfo, int scan_index,
   const ScanTokenInfo& sti = m->scan_token_info[scan_index];
   const uint8_t context = m->ac_ctx_offset[scan_index];
   const HuffmanCodeTable* code = &m->coding_tables[m->context_map[context]];
-  size_t cycle_len = bw->len / 64;
+  const int* depths = code->depth;
+  const int* codes = code->code;
+  const size_t cycle_len = bw->len / 64;
   size_t next_cycle = cycle_len;
   size_t refbit_idx = 0;
   size_t eobrun_idx = 0;
   size_t restart_idx = 0;
   size_t next_restart = sti.restarts[restart_idx];
   int next_restart_marker = 0;
-  for (size_t i = 0; i < sti.num_tokens; ++i) {
-    if (i == next_restart) {
+  uint64_t put_buffer = bw->put_buffer;
+  int free_bits = bw->free_bits;
+  size_t pos = bw->pos;
+  uint8_t* data = bw->data;
+  bool healthy = bw->healthy;
+  const RefToken* tokens = sti.tokens;
+  const uint8_t* refbits = sti.refbits;
+  const uint16_t* eobruns = sti.eobruns;
+  size_t i = 0;
+  while (i < sti.num_tokens) {
+    if (JPEGLI_UNLIKELY(i == next_restart)) {
+      bw->put_buffer = put_buffer;
+      bw->free_bits = free_bits;
+      bw->pos = pos;
+      bw->healthy = healthy;
       JumpToByteBoundary(bw);
       EmitMarker(bw, 0xD0 + next_restart_marker);
-      next_restart_marker += 1;
-      next_restart_marker &= 0x7;
+      next_restart_marker = (next_restart_marker + 1) & 0x7;
       next_restart = sti.restarts[++restart_idx];
+      put_buffer = bw->put_buffer;
+      free_bits = bw->free_bits;
+      pos = bw->pos;
     }
-    RefToken t = sti.tokens[i];
-    int symbol = t.symbol & 253;
-    uint16_t bits = 0;
-    if ((symbol & 1) == 0) {
-      int r = symbol >> 4;
-      if (r > 0 && r < 15) {
-        bits = sti.eobruns[eobrun_idx++];
+    size_t chunk_end = std::min(sti.num_tokens, i + next_cycle);
+    if (next_restart > i) {
+      chunk_end = std::min(chunk_end, next_restart);
+    }
+    next_cycle -= (chunk_end - i);
+    for (; i < chunk_end; ++i) {
+      RefToken t = tokens[i];
+      int symbol = t.symbol & 253;
+      uint16_t bits = 0;
+      if ((symbol & 1) == 0) {
+        int r = symbol >> 4;
+        if (r > 0 && r < 15) {
+          bits = eobruns[eobrun_idx++];
+        }
+      } else {
+        bits = (t.symbol >> 1) & 1;
       }
-    } else {
-      bits = (t.symbol >> 1) & 1;
+      WriteBitsLocal(put_buffer, free_bits, data, pos, healthy, depths[symbol],
+                     codes[symbol] | bits);
+      int nref = t.refbits;
+      if (nref > 0) {
+        const uint8_t* rb = refbits + refbit_idx;
+        refbit_idx += nref;
+#if JPEGLI_BYTE_ORDER_LITTLE
+        while (nref >= 8) {
+          uint64_t w;
+          memcpy(&w, rb, 8);
+          uint64_t packed = (w * 0x8040201008040201ULL) >> 56;
+          WriteBitsNonZeroLocal(put_buffer, free_bits, data, pos, 8, packed);
+          rb += 8;
+          nref -= 8;
+        }
+#endif
+        if (nref > 0) {
+          uint64_t rbits = 0;
+          for (int j = 0; j < nref; ++j) {
+            rbits = (rbits << 1) | rb[j];
+          }
+          WriteBitsNonZeroLocal(put_buffer, free_bits, data, pos, nref, rbits);
+        }
+      }
     }
-    WriteBits(bw, code->depth[symbol], code->code[symbol] | bits);
-    for (int j = 0; j < t.refbits; ++j) {
-      WriteBits(bw, 1, sti.refbits[refbit_idx++]);
-    }
-    if (--next_cycle == 0) {
+    if (next_cycle == 0) {
+      bw->put_buffer = put_buffer;
+      bw->free_bits = free_bits;
+      bw->pos = pos;
+      bw->healthy = healthy;
       if (!EmptyBitWriterBuffer(bw)) {
         JPEGLI_ERROR("Output suspension is not supported in finish_compress");
       }
+      pos = bw->pos;
       next_cycle = cycle_len;
     }
   }
+  bw->put_buffer = put_buffer;
+  bw->free_bits = free_bits;
+  bw->pos = pos;
+  bw->healthy = healthy;
 }
 
 void WriteDCRefinementBits(j_compress_ptr cinfo, int scan_index,
