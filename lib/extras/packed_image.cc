@@ -32,7 +32,7 @@ StatusOr<PackedImage> PackedImage::Create(size_t xsize, size_t ysize,
                                           const JpegliPixelFormat& format) {
   JPEGLI_ASSIGN_OR_RETURN(size_t stride, CalcStride(format, xsize));
   size_t pixels_size = ysize * stride;
-  if ((pixels_size / stride) != ysize) {
+  if (stride > 0 && (pixels_size / stride) != ysize) {
     return JPEGLI_FAILURE("Image too big");
   }
   PackedImage image(xsize, ysize, format, stride);
@@ -47,6 +47,9 @@ StatusOr<PackedImage> PackedImage::Copy() const {
   // Resulting copy_stride have to be less or equal to original -> always ok.
   JPEGLI_ASSIGN_OR_RETURN(size_t copy_stride, CalcStride(format, xsize));
   PackedImage copy(xsize, ysize, format, copy_stride);
+  if (!copy.pixels()) {
+    return JPEGLI_FAILURE("Failed to allocate memory for image copy");
+  }
   const uint8_t* orig_pixels = reinterpret_cast<const uint8_t*>(pixels());
   uint8_t* copy_pixels = reinterpret_cast<uint8_t*>(copy.pixels());
   if (stride == copy_stride) {
@@ -115,6 +118,9 @@ StatusOr<size_t> PackedImage::CalcStride(const JpegliPixelFormat& format,
                                          size_t xsize) {
   size_t multiplier = (BitsPerChannel(format.data_type) * format.num_channels /
                        jpegli::kBitsPerByte);
+  if (multiplier == 0) {
+    return JPEGLI_FAILURE("Invalid pixel format (zero bytes per pixel)");
+  }
   size_t stride = xsize * multiplier;
   if ((stride / multiplier) != xsize) {
     return JPEGLI_FAILURE("Image too big");

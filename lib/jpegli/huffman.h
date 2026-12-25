@@ -46,7 +46,7 @@ void BuildJpegHuffmanTable(const uint32_t* count, const uint32_t* symbols,
 // the symbol.
 //
 // See http://en.wikipedia.org/wiki/Huffman_coding
-void CreateHuffmanTree(const uint32_t* data, size_t length, int tree_limit,
+void CreateHuffmanTree(const uint64_t* data, size_t length, int tree_limit,
                        uint8_t* depth);
 
 void ValidateHuffmanTable(j_common_ptr cinfo, const JHUFF_TBL* table,

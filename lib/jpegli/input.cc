@@ -57,10 +57,10 @@ void ReadUint8Row(const uint8_t* row_in, size_t x0, size_t len,
 template <size_t C, bool swap_endianness = false>
 void ReadUint16Row(const uint8_t* row_in, size_t x0, size_t len,
                    float* row_out[kMaxComponents]) {
-  const uint16_t* row16 = reinterpret_cast<const uint16_t*>(row_in);
   for (size_t x = x0; x < len; ++x) {
     for (size_t c = 0; c < C; ++c) {
-      uint16_t val = row16[C * x + c];
+      uint16_t val;
+      memcpy(&val, row_in + (C * x + c) * sizeof(uint16_t), sizeof(uint16_t));
       if (swap_endianness) val = JPEGLI_BSWAP16(val);
       row_out[c][x] = val * kMul16;
     }
@@ -70,10 +70,10 @@ void ReadUint16Row(const uint8_t* row_in, size_t x0, size_t len,
 template <size_t C, bool swap_endianness = false>
 void ReadFloatRow(const uint8_t* row_in, size_t x0, size_t len,
                   float* row_out[kMaxComponents]) {
-  const float* rowf = reinterpret_cast<const float*>(row_in);
   for (size_t x = x0; x < len; ++x) {
     for (size_t c = 0; c < C; ++c) {
-      float val = rowf[C * x + c];
+      float val;
+      memcpy(&val, row_in + (C * x + c) * sizeof(float), sizeof(float));
       if (swap_endianness) val = BSwapFloat(val);
       row_out[c][x] = val * kMulFloat;
     }

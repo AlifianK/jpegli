@@ -112,9 +112,9 @@ void BuildJpegHuffmanTable(const uint32_t* count, const uint32_t* symbols,
 
 // A node of a Huffman tree.
 struct HuffmanTree {
-  HuffmanTree(uint32_t count, int16_t left, int16_t right)
+  HuffmanTree(uint64_t count, int16_t left, int16_t right)
       : total_count(count), index_left(left), index_right_or_value(right) {}
-  uint32_t total_count;
+  uint64_t total_count;
   int16_t index_left;
   int16_t index_right_or_value;
 };
@@ -154,25 +154,32 @@ static JPEGLI_INLINE bool Compare(const HuffmanTree& v0,
 // we are not planning to use this with extremely long blocks.
 //
 // See http://en.wikipedia.org/wiki/Huffman_coding
-void CreateHuffmanTree(const uint32_t* data, const size_t length,
+void CreateHuffmanTree(const uint64_t* data, const size_t length,
                        const int tree_limit, uint8_t* depth) {
   // For block sizes below 64 kB, we never need to do a second iteration
   // of this loop. Probably all of our block sizes will be smaller than
   // that, so this loop is mostly of academic interest. If we actually
   // would need this, we would be better off with the Katajainen algorithm.
-  for (uint32_t count_limit = 1;; count_limit *= 2) {
+  uint64_t max_count = 0;
+  for (size_t i = 0; i < length; ++i) {
+    max_count = std::max(max_count, data[i]);
+  }
+  for (uint64_t count_limit = 1;; count_limit *= 2) {
     std::vector<HuffmanTree> tree;
     tree.reserve(2 * length + 1);
 
     for (size_t i = length; i != 0;) {
       --i;
       if (data[i]) {
-        const uint32_t count = std::max(data[i], count_limit - 1);
+        const uint64_t count = std::max(data[i], count_limit - 1);
         tree.emplace_back(count, -1, static_cast<int16_t>(i));
       }
     }
 
     const size_t n = tree.size();
+    if (n == 0) {
+      break;
+    }
     if (n == 1) {
       // Fake value; will be fixed on upper level.
       depth[tree[0].index_right_or_value] = 1;
@@ -188,7 +195,7 @@ void CreateHuffmanTree(const uint32_t* data, const size_t length,
     //              (n+1). These are naturally in ascending order.
     // [2n]: we add a sentinel at the end as well.
     // There will be (2n+1) elements at the end.
-    const HuffmanTree sentinel(std::numeric_limits<uint32_t>::max(), -1, -1);
+    const HuffmanTree sentinel(std::numeric_limits<uint64_t>::max(), -1, -1);
     tree.push_back(sentinel);
     tree.push_back(sentinel);
 
@@ -227,8 +234,10 @@ void CreateHuffmanTree(const uint32_t* data, const size_t length,
 
     // We need to pack the Huffman tree in tree_limit bits.
     // If this was not successful, add fake entities to the lowest values
-    // and retry.
-    if (*std::max_element(&depth[0], &depth[length]) <= tree_limit) {
+    // and retry. Once count_limit exceeds max_count, all non-zero counts are
+    // equal (flat tree, depth <= ceil(log2(n))), so stop to avoid overflow.
+    if (*std::max_element(&depth[0], &depth[length]) <= tree_limit ||
+        count_limit > max_count) {
       break;
     }
   }

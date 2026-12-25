@@ -1361,5 +1361,131 @@ TEST(DecoderErrorHandlingTest, MutateSingleBytes) {
   }
 }
 
+TEST(EncoderErrorHandlingTest, MixedAlMergedBandProgressive) {
+  static constexpr jpeg_scan_info kScript[] = {
+      {1, {0}, 0, 0, 0, 0},    // DC
+      {1, {0}, 1, 10, 0, 1},   // AC 1..10 Al=1
+      {1, {0}, 11, 63, 0, 2},  // AC 11..63 Al=2
+      {1, {0}, 11, 63, 2, 1},  // refine 11..63 2->1
+      {1, {0}, 1, 63, 1, 0},   // merged refine 1..63 1->0
+  };
+  uint8_t* buffer = nullptr;
+  unsigned long buffer_size = 0;  // NOLINT
+  jpeg_compress_struct cinfo;
+  const auto try_catch_block = [&]() -> bool {
+    ERROR_HANDLER_SETUP(jpegli);
+    jpegli_create_compress(&cinfo);
+    jpegli_mem_dest(&cinfo, &buffer, &buffer_size);
+    cinfo.image_width = 32;
+    cinfo.image_height = 32;
+    cinfo.input_components = 1;
+    cinfo.in_color_space = JCS_GRAYSCALE;
+    jpegli_set_defaults(&cinfo);
+    cinfo.scan_info = kScript;
+    cinfo.num_scans = sizeof(kScript) / sizeof(kScript[0]);
+    jpegli_start_compress(&cinfo, TRUE);
+    std::vector<uint8_t> row(32);
+    for (int y = 0; y < 32; ++y) {
+      for (int x = 0; x < 32; ++x) {
+        row[x] = static_cast<uint8_t>((x * 37 + y * 91 + (x ^ y) * 13) & 0xff);
+      }
+      JSAMPROW ptr = row.data();
+      jpegli_write_scanlines(&cinfo, &ptr, 1);
+    }
+    jpegli_finish_compress(&cinfo);
+    return true;
+  };
+  EXPECT_TRUE(try_catch_block());
+  jpegli_destroy_compress(&cinfo);
+  ASSERT_GT(buffer_size, 0u);
+  std::vector<uint8_t> compressed(buffer, buffer + buffer_size);
+  free(buffer);
+  EXPECT_TRUE(ParseCompressed(compressed));
+}
+
+TEST(EncoderErrorHandlingTest, SharpYuvAsymmetricSampling) {
+  uint8_t* buffer = nullptr;
+  unsigned long buffer_size = 0;  // NOLINT
+  jpeg_compress_struct cinfo;
+  const auto try_catch_block = [&]() -> bool {
+    ERROR_HANDLER_SETUP(jpegli);
+    jpegli_create_compress(&cinfo);
+    jpegli_mem_dest(&cinfo, &buffer, &buffer_size);
+    cinfo.image_width = 32;
+    cinfo.image_height = 32;
+    cinfo.input_components = 3;
+    cinfo.in_color_space = JCS_RGB;
+    jpegli_set_defaults(&cinfo);
+    // Asymmetric: Y 2x2, Cb 1x1 (h_factor=2, v_factor=2), Cr 2x2 (h_factor=1).
+    cinfo.comp_info[0].h_samp_factor = 2;
+    cinfo.comp_info[0].v_samp_factor = 2;
+    cinfo.comp_info[1].h_samp_factor = 1;
+    cinfo.comp_info[1].v_samp_factor = 1;
+    cinfo.comp_info[2].h_samp_factor = 2;
+    cinfo.comp_info[2].v_samp_factor = 2;
+    jpegli_set_sharp_yuv(&cinfo, TRUE);
+    jpegli_start_compress(&cinfo, TRUE);
+    std::vector<uint8_t> row(32 * 3, 128);
+    for (int y = 0; y < 32; ++y) {
+      JSAMPROW ptr = row.data();
+      jpegli_write_scanlines(&cinfo, &ptr, 1);
+    }
+    jpegli_finish_compress(&cinfo);
+    return true;
+  };
+  EXPECT_TRUE(try_catch_block());
+  jpegli_destroy_compress(&cinfo);
+  ASSERT_GT(buffer_size, 0u);
+  std::vector<uint8_t> compressed(buffer, buffer + buffer_size);
+  free(buffer);
+  EXPECT_TRUE(ParseCompressed(compressed));
+}
+
+TEST(DecoderErrorHandlingTest, SaveMarkersOutOfRange) {
+  jpeg_decompress_struct cinfo;
+  const auto try_catch_block = [&]() -> bool {
+    ERROR_HANDLER_SETUP(jpegli);
+    jpegli_create_decompress(&cinfo);
+    jpegli_save_markers(&cinfo, 0x100, 0xffff);
+    return true;
+  };
+  EXPECT_FALSE(try_catch_block());
+  jpegli_destroy_decompress(&cinfo);
+}
+
+TEST(DecoderErrorHandlingTest, SetOutputFormatAfterStart) {
+  jpeg_decompress_struct cinfo;
+  const auto try_catch_block = [&]() -> bool {
+    ERROR_HANDLER_SETUP(jpegli);
+    jpegli_create_decompress(&cinfo);
+    jpegli_mem_src(&cinfo, kCompressed0, kLen0);
+    EXPECT_EQ(JPEG_REACHED_SOS, jpegli_read_header(&cinfo, TRUE));
+    EXPECT_TRUE(jpegli_start_decompress(&cinfo));
+    jpegli_set_output_format(&cinfo, JPEGLI_TYPE_FLOAT, JPEGLI_NATIVE_ENDIAN);
+    return true;
+  };
+  EXPECT_FALSE(try_catch_block());
+  jpegli_destroy_decompress(&cinfo);
+}
+
+TEST(DecoderErrorHandlingTest, ExternalColormapTooLarge) {
+  jpeg_decompress_struct cinfo;
+  const auto try_catch_block = [&]() -> bool {
+    ERROR_HANDLER_SETUP(jpegli);
+    jpegli_create_decompress(&cinfo);
+    jpegli_mem_src(&cinfo, kCompressed0, kLen0);
+    EXPECT_EQ(JPEG_REACHED_SOS, jpegli_read_header(&cinfo, TRUE));
+    cinfo.quantize_colors = TRUE;
+    cinfo.actual_number_of_colors = 300;
+    std::vector<JSAMPLE> pal(300, 0);
+    JSAMPROW rows[3] = {pal.data(), pal.data(), pal.data()};
+    cinfo.colormap = rows;
+    jpegli_start_decompress(&cinfo);
+    return true;
+  };
+  EXPECT_FALSE(try_catch_block());
+  jpegli_destroy_decompress(&cinfo);
+}
+
 }  // namespace
 }  // namespace jpegli

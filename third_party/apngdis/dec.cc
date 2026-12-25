@@ -712,48 +712,25 @@ void SetColorData(PackedPixelFile* ppf, uint8_t color_type, uint8_t bit_depth,
     }
   }
 
-  ppf->info.bits_per_sample = bit_depth;
+  // ProgressiveRead_OnInfo calls png_set_expand(), which expands 1/2/4-bit
+  // samples and palettes to full-range 8-bit [0, 255]; 16-bit PNGs remain
+  // full-range 16-bit [0, 65535]. In PNG, sBIT only records source precision
+  // metadata (the stored samples are always scaled to full 8- or 16-bit range).
+  ppf->info.bits_per_sample = bit_depth > 8 ? 16 : 8;
 
-  if (palette_used) {
-    // palette will actually be 8-bit regardless of the index bitdepth
-    ppf->info.bits_per_sample = 8;
-  }
   if (color_used) {
     ppf->info.num_color_channels = 3;
     ppf->color_encoding.color_space = JPEGLI_COLOR_SPACE_RGB;
-    if (sig_bits) {
-      if (sig_bits->red == sig_bits->green &&
-          sig_bits->green == sig_bits->blue) {
-        ppf->info.bits_per_sample = sig_bits->red;
-      } else {
-        int maxbps =
-            std::max(sig_bits->red, std::max(sig_bits->green, sig_bits->blue));
-        JPEGLI_DEBUG_V(
-            2,
-            "sBIT chunk: bit depths for R, G, and B are not the same "
-            "(%i %i %i), while in JPEGLI they have to be the same. "
-            "Setting RGB bit depth to %i.",
-            sig_bits->red, sig_bits->green, sig_bits->blue, maxbps);
-        ppf->info.bits_per_sample = maxbps;
-      }
-    }
   } else {
     ppf->info.num_color_channels = 1;
     ppf->color_encoding.color_space = JPEGLI_COLOR_SPACE_GRAY;
-    if (sig_bits) ppf->info.bits_per_sample = sig_bits->gray;
   }
   if (alpha_channel_used || has_transparency) {
     ppf->info.alpha_bits = ppf->info.bits_per_sample;
-    if (sig_bits && sig_bits->alpha != ppf->info.bits_per_sample) {
-      JPEGLI_DEBUG_V(2,
-                     "sBIT chunk: bit depths for RGBA are inconsistent "
-                     "(%i %i %i %i). Setting A bitdepth to %i.",
-                     sig_bits->red, sig_bits->green, sig_bits->blue,
-                     sig_bits->alpha, ppf->info.bits_per_sample);
-    }
   } else {
     ppf->info.alpha_bits = 0;
   }
+  (void)sig_bits;
   ppf->color_encoding.color_space = (ppf->info.num_color_channels == 1)
                                         ? JPEGLI_COLOR_SPACE_GRAY
                                         : JPEGLI_COLOR_SPACE_RGB;
@@ -1013,15 +990,17 @@ Status DecodeImageAPNG(const Span<const uint8_t> bytes,
           png_color_8p sig_bits = nullptr;
           // Error is OK -> sig_bits remains nullptr.
           png_get_sBIT(ctx.png_ptr, ctx.info_ptr, &sig_bits);
+          const uint8_t png_bit_depth =
+              png_get_bit_depth(ctx.png_ptr, ctx.info_ptr);
           SetColorData(ppf, png_get_color_type(ctx.png_ptr, ctx.info_ptr),
-                       png_get_bit_depth(ctx.png_ptr, ctx.info_ptr), sig_bits,
+                       png_bit_depth, sig_bits,
                        png_get_valid(ctx.png_ptr, ctx.info_ptr, PNG_INFO_tRNS));
           num_channels =
               ppf->info.num_color_channels + (ppf->info.alpha_bits ? 1 : 0);
           format = {
               /*num_channels=*/num_channels,
-              /*data_type=*/ppf->info.bits_per_sample > 8 ? JPEGLI_TYPE_UINT16
-                                                          : JPEGLI_TYPE_UINT8,
+              /*data_type=*/png_bit_depth > 8 ? JPEGLI_TYPE_UINT16
+                                              : JPEGLI_TYPE_UINT8,
               /*endianness=*/JPEGLI_BIG_ENDIAN,
               /*align=*/0,
           };

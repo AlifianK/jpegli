@@ -214,9 +214,9 @@ void TokenizeACProgressiveScanImpl(j_compress_ptr cinfo, int scan_index,
         ++m->cur_token_array;
         ta = &m->token_arrays[m->cur_token_array];
       }
-      m->num_tokens =
-          EstimateNumTokens(cinfo, by, comp->height_in_blocks,
-                            m->total_num_tokens, max_tokens_per_row);
+      const size_t scan_tokens = m->total_num_tokens - sti->token_offset;
+      m->num_tokens = EstimateNumTokens(cinfo, by, comp->height_in_blocks,
+                                        scan_tokens, max_tokens_per_row);
       ta->tokens = Allocate<Token>(cinfo, m->num_tokens, JPOOL_IMAGE);
       next_token = ta->tokens;
     }
@@ -363,7 +363,8 @@ void TokenizeACRefinementScanImpl(j_compress_ptr cinfo, int scan_index,
       restart_interval > 0 ? DivCeil(num_blocks, restart_interval) : 1;
   sti->tokens = m->next_refinement_token;
   sti->refbits = m->next_refinement_bit;
-  sti->eobruns = Allocate<uint16_t>(cinfo, num_blocks / 2, JPOOL_IMAGE);
+  sti->eobruns =
+      Allocate<uint16_t>(cinfo, std::max<size_t>(1, num_blocks / 2), JPOOL_IMAGE);
   sti->restarts = Allocate<size_t>(cinfo, num_restarts, JPOOL_IMAGE);
   RefToken* next_token = sti->tokens;
   RefToken* next_eob_token = next_token;
@@ -509,8 +510,10 @@ size_t EstimateNumTokens(j_compress_ptr cinfo, size_t mcu_y, size_t ysize_mcus,
     estimate = (4 * ysize_mcus * num_tokens) / (3 * mcu_y);
   }
   size_t mcus_left = ysize_mcus - mcu_y;
+  size_t remaining =
+      estimate > num_tokens ? estimate - num_tokens : max_per_row;
   return std::min(mcus_left * max_per_row,
-                  std::max(max_per_row, estimate - num_tokens));
+                  std::max(max_per_row, remaining));
 }
 
 namespace {
@@ -704,17 +707,18 @@ void TokenizeJpeg(j_compress_ptr cinfo) {
     m->next_refinement_token =
         Allocate<RefToken>(cinfo, max_refinement_tokens, JPOOL_IMAGE);
   }
-  for (int j = 0; j < max_num_refinement_scans; ++j) {
-    uint8_t* refinement_bits =
-        Allocate<uint8_t>(cinfo, num_refinement_bits, JPOOL_IMAGE);
+  // Process AC refinement scans in strictly descending order of Ah so that
+  // every Ah=k scan runs after all Ah=k+1 scans (even across merged bands with
+  // different initial Al), guaranteeing num_refinement_bits is an upper bound.
+  for (int ah = max_num_refinement_scans; ah >= 1; --ah) {
+    uint8_t* refinement_bits = Allocate<uint8_t>(
+        cinfo, std::max<size_t>(1, num_refinement_bits), JPOOL_IMAGE);
     m->next_refinement_bit = refinement_bits;
     size_t new_refinement_bits = 0;
     for (int i = 0; i < cinfo->num_scans; ++i) {
       const jpeg_scan_info* si = &cinfo->scan_info[i];
-      int comp_idx = si->component_index[0];
       ScanTokenInfo* sti = &m->scan_token_info[i];
-      if (si->Ss > 0 && si->Ah > 0 &&
-          si->Ah == num_refinement_scans[comp_idx][si->Ss] - j) {
+      if (si->Ss > 0 && si->Ah == ah) {
         int offset = m->ac_ctx_offset[i];
         TokenizeScan(cinfo, i, offset, sti);
         processed[i] = 1;
@@ -738,7 +742,7 @@ void TokenizeJpeg(j_compress_ptr cinfo) {
 namespace {
 
 struct Histogram {
-  int count[kJpegHuffmanAlphabetSize];
+  uint64_t count[kJpegHuffmanAlphabetSize];
   Histogram() { memset(count, 0, sizeof(count)); }
 };
 
@@ -758,7 +762,7 @@ void BuildHistograms(j_compress_ptr cinfo, Histogram* histograms) {
     const ScanTokenInfo& sti = m->scan_token_info[i];
     if (si.Ss > 0 && si.Ah > 0) {
       int context = m->ac_ctx_offset[i];
-      int* ac_histo = &histograms[context].count[0];
+      uint64_t* ac_histo = &histograms[context].count[0];
       for (size_t j = 0; j < sti.num_tokens; ++j) {
         ++ac_histo[sti.tokens[j].symbol & 253];
       }
@@ -773,23 +777,23 @@ struct JpegClusteredHistograms {
 };
 
 float HistogramCost(const Histogram& histo) {
-  std::vector<uint32_t> counts(kJpegHuffmanAlphabetSize + 1);
-  std::vector<uint8_t> depths(kJpegHuffmanAlphabetSize + 1);
+  uint64_t counts[kJpegHuffmanAlphabetSize + 1];
+  uint8_t depths[kJpegHuffmanAlphabetSize + 1] = {};
   for (size_t i = 0; i < kJpegHuffmanAlphabetSize; ++i) {
     counts[i] = histo.count[i];
   }
   counts[kJpegHuffmanAlphabetSize] = 1;
-  CreateHuffmanTree(counts.data(), counts.size(), kJpegHuffmanMaxBitLength,
-                    depths.data());
+  CreateHuffmanTree(counts, kJpegHuffmanAlphabetSize + 1,
+                    kJpegHuffmanMaxBitLength, depths);
   size_t header_bits = (1 + kJpegHuffmanMaxBitLength) * 8;
-  size_t data_bits = 0;
+  uint64_t data_bits = 0;
   for (size_t i = 0; i < kJpegHuffmanAlphabetSize; ++i) {
     if (depths[i] > 0) {
       header_bits += 8;
-      data_bits += static_cast<size_t>(counts[i]) * depths[i];
+      data_bits += counts[i] * depths[i];
     }
   }
-  return header_bits + data_bits;
+  return static_cast<float>(header_bits + data_bits);
 }
 
 void AddHistograms(const Histogram& a, const Histogram& b, Histogram* c) {
@@ -799,7 +803,7 @@ void AddHistograms(const Histogram& a, const Histogram& b, Histogram* c) {
 }
 
 bool IsEmptyHistogram(const Histogram& histo) {
-  for (int count : histo.count) {
+  for (uint64_t count : histo.count) {
     if (count) return false;
   }
   return true;
@@ -893,14 +897,14 @@ void CopyHuffmanTable(j_compress_ptr cinfo, int index, bool is_dc,
 }
 
 void BuildJpegHuffmanTable(const Histogram& histo, JHUFF_TBL* table) {
-  std::vector<uint32_t> counts(kJpegHuffmanAlphabetSize + 1);
-  std::vector<uint8_t> depths(kJpegHuffmanAlphabetSize + 1);
+  uint64_t counts[kJpegHuffmanAlphabetSize + 1];
+  uint8_t depths[kJpegHuffmanAlphabetSize + 1] = {};
   for (size_t j = 0; j < kJpegHuffmanAlphabetSize; ++j) {
     counts[j] = histo.count[j];
   }
   counts[kJpegHuffmanAlphabetSize] = 1;
-  CreateHuffmanTree(counts.data(), counts.size(), kJpegHuffmanMaxBitLength,
-                    depths.data());
+  CreateHuffmanTree(counts, kJpegHuffmanAlphabetSize + 1,
+                    kJpegHuffmanMaxBitLength, depths);
   memset(table, 0, sizeof(JHUFF_TBL));
   for (size_t i = 0; i < kJpegHuffmanAlphabetSize; ++i) {
     if (depths[i] > 0) {

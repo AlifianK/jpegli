@@ -392,7 +392,9 @@ void WriteTokens(j_compress_ptr cinfo, int scan_index, JpegBitWriter* bw) {
           total_tokens < sti.token_offset ? sti.token_offset - total_tokens : 0;
       size_t end_ix = std::min(sti.token_offset + sti.num_tokens - total_tokens,
                                num_tokens);
-      const size_t cycle_len = bw->len / 8;
+      // Worst-case token is 31 bits (~4 bytes) -> 8 bytes with 0xFF stuffing.
+      // Reserve 256 bytes of headroom for put_buffer discharge and restarts.
+      const size_t cycle_len = bw->len > 256 ? (bw->len - 256) / 10 : 1;
       size_t next_cycle = cycle_len;
       uint64_t put_buffer = bw->put_buffer;
       int free_bits = bw->free_bits;
@@ -468,7 +470,9 @@ void WriteACRefinementTokens(j_compress_ptr cinfo, int scan_index,
   const HuffmanCodeTable* code = &m->coding_tables[m->context_map[context]];
   const int* depths = code->depth;
   const int* codes = code->code;
-  const size_t cycle_len = bw->len / 64;
+  // Worst-case RefToken is 16 (Huffman) + 14 (EOBRUN) + 255 (refbits) = 285
+  // bits (36 bytes) -> 72 bytes with 0xFF stuffing. Reserve 256 bytes headroom.
+  const size_t cycle_len = bw->len > 256 ? (bw->len - 256) / 80 : 1;
   size_t next_cycle = cycle_len;
   size_t refbit_idx = 0;
   size_t eobrun_idx = 0;
@@ -565,7 +569,9 @@ void WriteDCRefinementBits(j_compress_ptr cinfo, int scan_index,
   size_t restart_idx = 0;
   size_t next_restart = sti.restarts[restart_idx];
   int next_restart_marker = 0;
-  size_t cycle_len = bw->len * 4;
+  // Worst-case DC refinement bits are all-1s (0xFF stuffed -> 2x expansion,
+  // 4 bits/byte). Use 3 bits/byte with 256 bytes headroom for restarts.
+  size_t cycle_len = bw->len > 256 ? (bw->len - 256) * 3 : 1;
   size_t next_cycle = cycle_len;
   size_t refbit_idx = 0;
   for (size_t i = 0; i < sti.num_tokens; ++i) {

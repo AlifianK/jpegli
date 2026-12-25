@@ -471,6 +471,11 @@ void FindCandidatesForCell(j_decompress_ptr cinfo, int ncomp, const int cell[],
 
 void CreateInverseColorMap(j_decompress_ptr cinfo) {
   jpeg_decomp_master* m = cinfo->master;
+  if (cinfo->actual_number_of_colors < 1 ||
+      cinfo->actual_number_of_colors > static_cast<int>(kMaxColors)) {
+    JPEGLI_ERROR("actual_number_of_colors must be between 1 and %d.",
+                 static_cast<int>(kMaxColors));
+  }
   int ncomp = cinfo->out_color_components;
   JPEGLI_CHECK(ncomp > 0);
   JPEGLI_CHECK(ncomp <= kMaxComponents);

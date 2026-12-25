@@ -434,7 +434,9 @@ void AllocateBuffers(j_compress_ptr cinfo) {
   const bool active_sharpyuv =
       m->use_sharpyuv && !cinfo->raw_data_in &&
       cinfo->jpeg_color_space == JCS_YCbCr && cinfo->num_components >= 3 &&
-      m->h_factor[1] == 2 && m->v_factor[1] == 2;
+      m->h_factor[0] == 1 && m->v_factor[0] == 1 &&
+      m->h_factor[1] == 2 && m->v_factor[1] == 2 &&
+      m->h_factor[2] == 2 && m->v_factor[2] == 2;
   if (!cinfo->raw_data_in) {
     int num_all_components =
         std::max(cinfo->input_components, cinfo->num_components);
@@ -635,7 +637,14 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
   JPEGLI_CHECK(cinfo->master->next_iMCU_row < cinfo->total_iMCU_rows);
   if (!cinfo->raw_data_in) {
     ApplyInputSmoothing(cinfo);
-    if (cinfo->master->use_sharpyuv && cinfo->jpeg_color_space == JCS_YCbCr) {
+    jpeg_comp_master* m = cinfo->master;
+    const bool active_sharpyuv =
+        m->use_sharpyuv && cinfo->jpeg_color_space == JCS_YCbCr &&
+        cinfo->num_components >= 3 &&
+        m->h_factor[0] == 1 && m->v_factor[0] == 1 &&
+        m->h_factor[1] == 2 && m->v_factor[1] == 2 &&
+        m->h_factor[2] == 2 && m->v_factor[2] == 2;
+    if (active_sharpyuv) {
       ApplySharpYuvDownsample(cinfo);
     } else {
       DownsampleInputBuffer(cinfo);
