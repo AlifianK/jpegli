@@ -29,6 +29,7 @@
 #include "lib/jpegli/input.h"
 #include "lib/jpegli/memory_manager.h"
 #include "lib/jpegli/quant.h"
+#include "lib/jpegli/sharp_yuv.h"
 #include "lib/jpegli/simd.h"
 #include "lib/jpegli/types.h"
 
@@ -424,11 +425,22 @@ void AllocateBuffers(j_compress_ptr cinfo) {
   size_t total_iMCU_cols = DivCeil(cinfo->image_width, iMCU_width);
   size_t xsize_full = total_iMCU_cols * iMCU_width;
   size_t ysize_full = 3 * iMCU_height;
+  memset(m->input_rgb, 0, sizeof(m->input_rgb));
+  memset(m->sharpyuv_workspace, 0, sizeof(m->sharpyuv_workspace));
+  const bool active_sharpyuv =
+      m->use_sharpyuv && !cinfo->raw_data_in &&
+      cinfo->jpeg_color_space == JCS_YCbCr && cinfo->num_components >= 3 &&
+      m->h_factor[1] == 2 && m->v_factor[1] == 2;
   if (!cinfo->raw_data_in) {
     int num_all_components =
         std::max(cinfo->input_components, cinfo->num_components);
     for (int c = 0; c < num_all_components; ++c) {
       m->input_buffer[c].Allocate(cinfo, ysize_full, xsize_full);
+    }
+    if (active_sharpyuv && cinfo->in_color_space == JCS_RGB) {
+      for (int c = 0; c < 3; ++c) {
+        m->input_rgb[c].Allocate(cinfo, ysize_full, xsize_full);
+      }
     }
   }
   for (int c = 0; c < cinfo->num_components; ++c) {
@@ -489,6 +501,17 @@ void AllocateBuffers(j_compress_ptr cinfo) {
     m->zero_bias_mul[c] = Allocate<float>(cinfo, DCTSIZE2, JPOOL_IMAGE_ALIGNED);
     memset(m->zero_bias_mul[c], 0, DCTSIZE2 * sizeof(float));
     memset(m->zero_bias_offset[c], 0, DCTSIZE2 * sizeof(float));
+  }
+  if (active_sharpyuv) {
+    const size_t down_height = iMCU_height / 2;
+    const size_t down_width = xsize_full / 2;
+    // ws[0..1]: deinterleaved 2x2 target_y and best_y (4 rows per chroma row).
+    m->sharpyuv_workspace[0].Allocate(cinfo, 4 * down_height, down_width);
+    m->sharpyuv_workspace[1].Allocate(cinfo, 4 * down_height, down_width);
+    // ws[2..7]: target_cb/cr and double-buffered best_cb/cr.
+    for (int i = 2; i < 8; ++i) {
+      m->sharpyuv_workspace[i].Allocate(cinfo, down_height, down_width);
+    }
   }
 }
 
@@ -586,10 +609,18 @@ void PadInputBuffer(j_compress_ptr cinfo, float* row[kMaxComponents]) {
   }
   if (m->next_input_row == cinfo->image_height) {
     size_t num_rows = m->ysize_blocks * DCTSIZE - cinfo->image_height;
+    const size_t last_rgb_row = m->next_input_row - 1;
+    const bool pad_rgb = m->input_rgb[0].HasData();
     for (size_t i = 0; i < num_rows; ++i) {
       for (int c = 0; c < cinfo->num_components; ++c) {
         float* dest = m->input_buffer[c].Row(m->next_input_row) - 1;
         memcpy(dest, row[c] - 1, (len1 + 2) * sizeof(dest[0]));
+      }
+      if (pad_rgb) {
+        for (int c = 0; c < 3; ++c) {
+          memcpy(m->input_rgb[c].Row(m->next_input_row),
+                 m->input_rgb[c].Row(last_rgb_row), len1 * sizeof(float));
+        }
       }
       ++m->next_input_row;
     }
@@ -600,7 +631,11 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
   JPEGLI_CHECK(cinfo->master->next_iMCU_row < cinfo->total_iMCU_rows);
   if (!cinfo->raw_data_in) {
     ApplyInputSmoothing(cinfo);
-    DownsampleInputBuffer(cinfo);
+    if (cinfo->master->use_sharpyuv && cinfo->jpeg_color_space == JCS_YCbCr) {
+      ApplySharpYuvDownsample(cinfo);
+    } else {
+      DownsampleInputBuffer(cinfo);
+    }
   }
   ComputeAdaptiveQuantField(cinfo);
   if (IsStreamingSupported(cinfo)) {
@@ -687,12 +722,16 @@ void jpegli_CreateCompress(j_compress_ptr cinfo, int version,
   memset(cinfo->arith_ac_K, 0, sizeof(cinfo->arith_ac_K));
   cinfo->write_Adobe_marker = FALSE;
   cinfo->master = jpegli::Allocate<jpeg_comp_master>(cinfo, 1);
+  memset(cinfo->master->input_rgb, 0, sizeof(cinfo->master->input_rgb));
+  memset(cinfo->master->sharpyuv_workspace, 0,
+         sizeof(cinfo->master->sharpyuv_workspace));
   jpegli::InitializeCompressParams(cinfo);
   cinfo->master->force_baseline = true;
   cinfo->master->xyb_mode = false;
   cinfo->master->cicp_transfer_function = 2;  // unknown transfer function code
   cinfo->master->use_std_tables = false;
   cinfo->master->use_adaptive_quantization = true;
+  cinfo->master->use_sharpyuv = false;
   cinfo->master->progressive_level = jpegli::kDefaultProgressiveLevel;
   cinfo->master->data_type = JPEGLI_TYPE_UINT8;
   cinfo->master->endianness = JPEGLI_NATIVE_ENDIAN;
@@ -928,6 +967,11 @@ void jpegli_enable_adaptive_quantization(j_compress_ptr cinfo, boolean value) {
   cinfo->master->use_adaptive_quantization = FROM_JPEGLI_BOOL(value);
 }
 
+void jpegli_set_sharp_yuv(j_compress_ptr cinfo, boolean enable) {
+  CheckState(cinfo, jpegli::kEncStart);
+  cinfo->master->use_sharpyuv = FROM_JPEGLI_BOOL(enable);
+}
+
 void jpegli_simple_progression(j_compress_ptr cinfo) {
   CheckState(cinfo, jpegli::kEncStart);
   jpegli_set_progressive_level(cinfo, 2);
@@ -1150,8 +1194,22 @@ JDIMENSION jpegli_write_scanlines(j_compress_ptr cinfo, JSAMPARRAY scanlines,
     cinfo->next_scanline += input_lag;
   }
   float* rows[jpegli::kMaxComponents];
+  const bool snapshot_rgb = m->input_rgb[0].HasData();
   for (size_t i = input_lag; i < num_lines; ++i) {
     jpegli::ReadInputRow(cinfo, scanlines[i], rows);
+    if (snapshot_rgb) {
+      size_t row_idx = m->next_input_row - 1;
+      size_t img_w = cinfo->image_width;
+      size_t pad_w = m->xsize_blocks * DCTSIZE;
+      for (int c = 0; c < 3; ++c) {
+        float* rgb_row = m->input_rgb[c].Row(row_idx);
+        memcpy(rgb_row, rows[c], img_w * sizeof(float));
+        float last = rgb_row[img_w - 1];
+        for (size_t x = img_w; x < pad_w; ++x) {
+          rgb_row[x] = last;
+        }
+      }
+    }
     (*m->color_transform)(rows, cinfo->image_width);
     jpegli::PadInputBuffer(cinfo, rows);
     jpegli::ProcessiMCURows(cinfo);

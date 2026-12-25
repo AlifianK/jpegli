@@ -77,6 +77,11 @@ struct Args {
                            &settings.xyb, &SetBooleanTrue, 1);
 
     cmdline->AddOptionFlag(
+        '\0', "sharp_yuv",
+        "Use true linear-light sharp YUV downsampling for 4:2:0",
+        &settings.use_sharpyuv, &SetBooleanTrue, 1);
+
+    cmdline->AddOptionFlag(
         '\0', "std_quant",
         "Use quantization tables based on Annex K of the JPEG standard.",
         &settings.use_std_quant_tables, &SetBooleanTrue, 1);
