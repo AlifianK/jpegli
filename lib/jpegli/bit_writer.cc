@@ -20,7 +20,17 @@ namespace jpegli {
 void JpegBitWriterInit(j_compress_ptr cinfo) {
   jpeg_comp_master* m = cinfo->master;
   JpegBitWriter* bw = &m->bw;
-  size_t buffer_size = m->blocks_per_iMCU_row * (DCTSIZE2 * 16 + 8) + (1 << 16);
+  // Only streaming fixed-Huffman (-p 0 --fixed_code) buffers an entire iMCU
+  // row before flushing; all other modes flush periodically within a 64 KiB
+  // scratch buffer. Worst-case sequential block is 64 coeffs * 4B * 2 (0xFF
+  // stuffing) = 512 bytes (+ 8 bytes margin).
+  const bool streaming_bits =
+      cinfo->global_state != kEncWriteCoeffs &&
+      cinfo->restart_interval == 0 && cinfo->restart_in_rows == 0 &&
+      cinfo->num_scans == 1 && m->psnr_target == 0 && !cinfo->optimize_coding;
+  size_t buffer_size =
+      streaming_bits ? m->blocks_per_iMCU_row * (DCTSIZE2 * 8 + 8) + (1 << 16)
+                     : (1 << 16);
   bw->cinfo = cinfo;
   bw->data = Allocate<uint8_t>(cinfo, buffer_size, JPOOL_IMAGE);
   bw->len = buffer_size;

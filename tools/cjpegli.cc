@@ -206,16 +206,20 @@ int CJpegliMain(int argc, const char* argv[]) {
     return EXIT_FAILURE;
   }
 
+  const size_t input_file_size = input_bytes.size();
   jpegli::extras::PackedPixelFile ppf;
   if (!jpegli::extras::DecodeBytes(jpegli::Bytes(input_bytes),
                                    args.color_hints_proxy.target, &ppf)) {
     fprintf(stderr, "Failed to decode input image %s\n", args.file_in);
     return EXIT_FAILURE;
   }
+  // Release raw input file buffer immediately before encoding.
+  input_bytes.clear();
+  input_bytes.shrink_to_fit();
 
   if (!args.quiet) {
     fprintf(stderr, "Read %ux%u image, %" PRIuS " bytes.\n", ppf.info.xsize,
-            ppf.info.ysize, input_bytes.size());
+            ppf.info.ysize, input_file_size);
   }
 
   if (!ValidateArgs(args) || !SetDistance(args, cmdline, &args.settings)) {

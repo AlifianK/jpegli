@@ -41,6 +41,34 @@ namespace extras {
 
 namespace {
 
+struct VectorDestMgr {
+  jpeg_destination_mgr pub;
+  std::vector<uint8_t>* out;
+  static constexpr size_t kChunk = 65536;
+
+  static void Init(j_compress_ptr cinfo) {
+    auto* d = reinterpret_cast<VectorDestMgr*>(cinfo->dest);
+    d->out->resize(kChunk);
+    d->pub.next_output_byte = d->out->data();
+    d->pub.free_in_buffer = kChunk;
+  }
+
+  static boolean Empty(j_compress_ptr cinfo) {
+    auto* d = reinterpret_cast<VectorDestMgr*>(cinfo->dest);
+    size_t old_size = d->out->size();
+    size_t add = std::max(kChunk, old_size / 2);
+    d->out->resize(old_size + add);
+    d->pub.next_output_byte = d->out->data() + old_size;
+    d->pub.free_in_buffer = add;
+    return TRUE;
+  }
+
+  static void Term(j_compress_ptr cinfo) {
+    auto* d = reinterpret_cast<VectorDestMgr*>(cinfo->dest);
+    d->out->resize(d->out->size() - d->pub.free_in_buffer);
+  }
+};
+
 void MyErrorExit(j_common_ptr cinfo) {
   jmp_buf* env = static_cast<jmp_buf*>(cinfo->client_data);
   (*cinfo->err->output_message)(cinfo);
@@ -367,19 +395,25 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
 
   // We need to declare all the non-trivial destructor local variables
   // before the call to setjmp().
-  unsigned char* output_buffer = nullptr;
-  unsigned long output_size = 0;  // NOLINT
   std::vector<uint8_t> row_bytes;
   std::vector<float> float_row;
-  const size_t max_vector_size = MaxVectorSize();
-  size_t rowlen = RoundUpTo(ppf.info.xsize, max_vector_size);
-  hwy::AlignedFreeUniquePtr<float[]> xyb_tmp =
-      hwy::AllocateAligned<float>(6 * rowlen);
-  hwy::AlignedFreeUniquePtr<float[]> premul_absorb =
-      hwy::AllocateAligned<float>(max_vector_size * 12);
-  ComputePremulAbsorb(255.0f, premul_absorb.get());
+  size_t rowlen = 0;
+  hwy::AlignedFreeUniquePtr<float[]> xyb_tmp;
+  hwy::AlignedFreeUniquePtr<float[]> premul_absorb;
+  if (jpeg_settings.xyb) {
+    const size_t max_vector_size = MaxVectorSize();
+    rowlen = RoundUpTo(ppf.info.xsize, max_vector_size);
+    xyb_tmp = hwy::AllocateAligned<float>(6 * rowlen);
+    premul_absorb = hwy::AllocateAligned<float>(max_vector_size * 12);
+    ComputePremulAbsorb(255.0f, premul_absorb.get());
+  }
 
   jpeg_compress_struct cinfo;
+  VectorDestMgr dest_mgr;
+  dest_mgr.pub.init_destination = &VectorDestMgr::Init;
+  dest_mgr.pub.empty_output_buffer = &VectorDestMgr::Empty;
+  dest_mgr.pub.term_destination = &VectorDestMgr::Term;
+  dest_mgr.out = compressed;
   const auto try_catch_block = [&]() -> bool {
     jpeg_error_mgr jerr;
     jmp_buf env;
@@ -390,7 +424,7 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
     }
     cinfo.client_data = static_cast<void*>(&env);
     jpegli_create_compress(&cinfo);
-    jpegli_mem_dest(&cinfo, &output_buffer, &output_size);
+    cinfo.dest = &dest_mgr.pub;
     const JpegliBasicInfo& info = ppf.info;
     cinfo.image_width = info.xsize;
     cinfo.image_height = info.ysize;
@@ -594,13 +628,10 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
       }
     }
     jpegli_finish_compress(&cinfo);
-    compressed->resize(output_size);
-    std::copy_n(output_buffer, output_size, compressed->data());
     return true;
   };
   bool success = try_catch_block();
   jpegli_destroy_compress(&cinfo);
-  if (output_buffer) free(output_buffer);
   return success;
 }
 

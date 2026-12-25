@@ -68,11 +68,20 @@ struct MemoryDestinationManager {
 
   static boolean empty_output_buffer(j_compress_ptr cinfo) {
     auto* dest = reinterpret_cast<MemoryDestinationManager*>(cinfo->dest);
-    uint8_t* next_buffer =
-        reinterpret_cast<uint8_t*>(malloc(dest->buffer_size * 2));
-    memcpy(next_buffer, dest->current_buffer, dest->buffer_size);
+    size_t new_size = dest->buffer_size * 2;
+    uint8_t* next_buffer;
     if (dest->temp_buffer != nullptr) {
-      free(dest->temp_buffer);
+      next_buffer =
+          reinterpret_cast<uint8_t*>(realloc(dest->temp_buffer, new_size));
+      if (next_buffer == nullptr) {
+        JPEGLI_ERROR("Out of memory growing jpegli_mem_dest buffer");
+      }
+    } else {
+      next_buffer = reinterpret_cast<uint8_t*>(malloc(new_size));
+      if (next_buffer == nullptr) {
+        JPEGLI_ERROR("Out of memory growing jpegli_mem_dest buffer");
+      }
+      memcpy(next_buffer, dest->current_buffer, dest->buffer_size);
     }
     dest->temp_buffer = next_buffer;
     dest->current_buffer = next_buffer;
@@ -80,7 +89,7 @@ struct MemoryDestinationManager {
     *dest->output_size = dest->buffer_size;
     dest->pub.next_output_byte = next_buffer + dest->buffer_size;
     dest->pub.free_in_buffer = dest->buffer_size;
-    dest->buffer_size *= 2;
+    dest->buffer_size = new_size;
     return TRUE;
   }
 
@@ -101,12 +110,12 @@ void jpegli_stdio_dest(j_compress_ptr cinfo, FILE* outfile) {
     JPEGLI_ERROR("jpegli_stdio_dest: a different dest manager was already set");
   }
   if (!cinfo->dest) {
-    cinfo->dest = reinterpret_cast<jpeg_destination_mgr*>(
-        jpegli::Allocate<jpegli::StdioDestinationManager>(cinfo, 1));
+    auto* dest = jpegli::Allocate<jpegli::StdioDestinationManager>(cinfo, 1);
+    dest->buffer = jpegli::Allocate<uint8_t>(cinfo, jpegli::kDestBufferSize);
+    cinfo->dest = reinterpret_cast<jpeg_destination_mgr*>(dest);
   }
   auto* dest = reinterpret_cast<jpegli::StdioDestinationManager*>(cinfo->dest);
   dest->f = outfile;
-  dest->buffer = jpegli::Allocate<uint8_t>(cinfo, jpegli::kDestBufferSize);
   dest->pub.next_output_byte = dest->buffer;
   dest->pub.free_in_buffer = jpegli::kDestBufferSize;
   dest->pub.init_destination =

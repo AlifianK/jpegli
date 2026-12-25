@@ -96,5 +96,81 @@ static JPEGLI_INLINE void WriteBits(JpegBitWriter* bw, int nbits,
   bw->put_buffer |= bits;
 }
 
+static JPEGLI_INLINE void DischargeLocal(uint64_t put_buffer,
+                                         uint8_t* JPEGLI_RESTRICT data,
+                                         size_t& pos) {
+  if (JPEGLI_UNLIKELY(HasZeroByte(~put_buffer) != 0)) {
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      uint8_t b = static_cast<uint8_t>((put_buffer >> shift) & 0xFF);
+      data[pos++] = b;
+      if (b == 0xFF) data[pos++] = 0;
+    }
+  } else {
+    StoreBE64(put_buffer, data + pos);
+    pos += 8;
+  }
+}
+
+static JPEGLI_INLINE void WriteBitsLocal(uint64_t& put_buffer, int& free_bits,
+                                         uint8_t* JPEGLI_RESTRICT data,
+                                         size_t& pos, bool& healthy, int nbits,
+                                         uint64_t bits) {
+  if (JPEGLI_UNLIKELY(nbits == 0)) {
+    healthy = false;
+    return;
+  }
+  free_bits -= nbits;
+  if (JPEGLI_UNLIKELY(free_bits < 0)) {
+    put_buffer <<= (free_bits + nbits);
+    put_buffer |= (bits >> -free_bits);
+    DischargeLocal(put_buffer, data, pos);
+    free_bits += 64;
+    put_buffer = nbits;
+  }
+  put_buffer <<= nbits;
+  put_buffer |= bits;
+}
+
+static JPEGLI_INLINE void WriteBitsNonZeroLocal(uint64_t& put_buffer,
+                                                int& free_bits,
+                                                uint8_t* JPEGLI_RESTRICT data,
+                                                size_t& pos, int nbits,
+                                                uint64_t bits) {
+  free_bits -= nbits;
+  if (JPEGLI_UNLIKELY(free_bits < 0)) {
+    put_buffer <<= (free_bits + nbits);
+    put_buffer |= (bits >> -free_bits);
+    DischargeLocal(put_buffer, data, pos);
+    free_bits += 64;
+    put_buffer = nbits;
+  }
+  put_buffer <<= nbits;
+  put_buffer |= bits;
+}
+
+static JPEGLI_INLINE void WriteRefBitsLocal(uint64_t& put_buffer,
+                                            int& free_bits,
+                                            uint8_t* JPEGLI_RESTRICT data,
+                                            size_t& pos, const uint8_t* rb,
+                                            int nref) {
+#if JPEGLI_BYTE_ORDER_LITTLE
+  while (nref >= 8) {
+    uint64_t w;
+    memcpy(&w, rb, 8);
+    uint64_t packed = (w * 0x8040201008040201ULL) >> 56;
+    WriteBitsNonZeroLocal(put_buffer, free_bits, data, pos, 8, packed);
+    rb += 8;
+    nref -= 8;
+  }
+#endif
+  if (nref > 0) {
+    uint64_t rbits = 0;
+    for (int j = 0; j < nref; ++j) {
+      rbits = (rbits << 1) | rb[j];
+    }
+    WriteBitsNonZeroLocal(put_buffer, free_bits, data, pos, nref, rbits);
+  }
+}
+
 }  // namespace jpegli
 #endif  // JPEGLI_LIB_JPEGLI_BIT_WRITER_H_

@@ -317,55 +317,6 @@ JPEGLI_INLINE void EmitMarker(JpegBitWriter* bw, int marker) {
   bw->data[bw->pos++] = marker;
 }
 
-JPEGLI_INLINE void DischargeLocal(uint64_t put_buffer,
-                                  uint8_t* JPEGLI_RESTRICT data, size_t& pos) {
-  if (JPEGLI_UNLIKELY(HasZeroByte(~put_buffer) != 0)) {
-    for (int shift = 56; shift >= 0; shift -= 8) {
-      uint8_t b = static_cast<uint8_t>((put_buffer >> shift) & 0xFF);
-      data[pos++] = b;
-      if (b == 0xFF) data[pos++] = 0;
-    }
-  } else {
-    StoreBE64(put_buffer, data + pos);
-    pos += 8;
-  }
-}
-
-JPEGLI_INLINE void WriteBitsLocal(uint64_t& put_buffer, int& free_bits,
-                                  uint8_t* JPEGLI_RESTRICT data, size_t& pos,
-                                  bool& healthy, int nbits, uint64_t bits) {
-  if (JPEGLI_UNLIKELY(nbits == 0)) {
-    healthy = false;
-    return;
-  }
-  free_bits -= nbits;
-  if (JPEGLI_UNLIKELY(free_bits < 0)) {
-    put_buffer <<= (free_bits + nbits);
-    put_buffer |= (bits >> -free_bits);
-    DischargeLocal(put_buffer, data, pos);
-    free_bits += 64;
-    put_buffer = nbits;
-  }
-  put_buffer <<= nbits;
-  put_buffer |= bits;
-}
-
-JPEGLI_INLINE void WriteBitsNonZeroLocal(uint64_t& put_buffer, int& free_bits,
-                                         uint8_t* JPEGLI_RESTRICT data,
-                                         size_t& pos, int nbits,
-                                         uint64_t bits) {
-  free_bits -= nbits;
-  if (JPEGLI_UNLIKELY(free_bits < 0)) {
-    put_buffer <<= (free_bits + nbits);
-    put_buffer |= (bits >> -free_bits);
-    DischargeLocal(put_buffer, data, pos);
-    free_bits += 64;
-    put_buffer = nbits;
-  }
-  put_buffer <<= nbits;
-  put_buffer |= bits;
-}
-
 void WriteTokens(j_compress_ptr cinfo, int scan_index, JpegBitWriter* bw) {
   jpeg_comp_master* m = cinfo->master;
   const HuffmanCodeTable* coding_tables = &m->coding_tables[0];
@@ -525,23 +476,7 @@ void WriteACRefinementTokens(j_compress_ptr cinfo, int scan_index,
       if (nref > 0) {
         const uint8_t* rb = refbits + refbit_idx;
         refbit_idx += nref;
-#if JPEGLI_BYTE_ORDER_LITTLE
-        while (nref >= 8) {
-          uint64_t w;
-          memcpy(&w, rb, 8);
-          uint64_t packed = (w * 0x8040201008040201ULL) >> 56;
-          WriteBitsNonZeroLocal(put_buffer, free_bits, data, pos, 8, packed);
-          rb += 8;
-          nref -= 8;
-        }
-#endif
-        if (nref > 0) {
-          uint64_t rbits = 0;
-          for (int j = 0; j < nref; ++j) {
-            rbits = (rbits << 1) | rb[j];
-          }
-          WriteBitsNonZeroLocal(put_buffer, free_bits, data, pos, nref, rbits);
-        }
+        WriteRefBitsLocal(put_buffer, free_bits, data, pos, rb, nref);
       }
     }
     if (next_cycle == 0) {

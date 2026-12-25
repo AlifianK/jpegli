@@ -16,6 +16,7 @@
 #include "lib/base/bits.h"
 #include "lib/base/status.h"
 #include "lib/base/types.h"
+#include "lib/jpegli/bit_writer.h"
 #include "lib/jpegli/common.h"
 #include "lib/jpegli/common_internal.h"
 #include "lib/jpegli/encode_internal.h"
@@ -482,6 +483,673 @@ void TokenizeACRefinementScanSIMD(j_compress_ptr cinfo, int scan_index,
   }
 }
 
+// ============================================================================
+// Direct 2-pass encoding (zero token/refinement/eobrun heap allocations)
+// ============================================================================
+
+template <int kAlMode>
+void CollectACProgressiveHistImpl(j_compress_ptr cinfo, int scan_index,
+                                  uint64_t* JPEGLI_RESTRICT histo) {
+  jpeg_comp_master* m = cinfo->master;
+  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
+  const int comp_idx = scan_info->component_index[0];
+  const jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+  const int Al = scan_info->Al;
+  const int Ss = scan_info->Ss;
+  const int Se = scan_info->Se;
+  const size_t restart_interval = m->scan_token_info[scan_index].restart_interval;
+  int restarts_to_go = restart_interval;
+  int eob_run = 0;
+  const auto emit_eob_run = [&]() {
+    int nbits = jpegli::FloorLog2Nonzero<uint32_t>(eob_run);
+    ++histo[nbits << 4u];
+    eob_run = 0;
+  };
+  const uint64_t range_mask =
+      ((~uint64_t{0}) >> (63 - Se)) & ((~uint64_t{0}) << Ss);
+  const bool short_band = (Se - Ss < 4);
+  for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+    JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
+        reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx], by,
+        1, FALSE);
+    const JDIMENSION width_in_blocks = comp->width_in_blocks;
+    if (short_band) {
+      for (JDIMENSION bx = 0; bx < width_in_blocks; ++bx) {
+        if (restart_interval > 0 && restarts_to_go == 0) {
+          if (eob_run > 0) emit_eob_run();
+          restarts_to_go = restart_interval;
+        }
+        const coeff_t* block = &blocks[0][bx][0];
+        int r = 0;
+        for (int k = Ss; k <= Se; ++k) {
+          int temp = block[k];
+          if (temp == 0) {
+            r++;
+            continue;
+          }
+          temp = (temp < 0 ? -temp : temp) >> Al;
+          if (temp == 0) {
+            r++;
+            continue;
+          }
+          if (eob_run > 0) emit_eob_run();
+          int nbits = jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1;
+          ++histo[(r << 4u) + nbits];
+          r = 0;
+        }
+        if (r > 0) {
+          ++eob_run;
+          if (eob_run == 0x7FFF) emit_eob_run();
+        }
+        --restarts_to_go;
+      }
+    } else {
+      for (JDIMENSION bx = 0; bx < width_in_blocks; ++bx) {
+        if (restart_interval > 0 && restarts_to_go == 0) {
+          if (eob_run > 0) emit_eob_run();
+          restarts_to_go = restart_interval;
+        }
+        const coeff_t* block = &blocks[0][bx][0];
+        uint64_t sig_mask =
+            ComputeBlockSigMaskMode<kAlMode, false>(block, Al, nullptr) &
+            range_mask;
+        if (sig_mask == 0) {
+          ++eob_run;
+          if (eob_run == 0x7FFF) emit_eob_run();
+        } else {
+          if (eob_run > 0) emit_eob_run();
+          int prev_k = Ss - 1;
+          do {
+            int k = static_cast<int>(Num0BitsBelowLS1Bit_Nonzero(sig_mask));
+            sig_mask &= sig_mask - 1;
+            int r = k - prev_k - 1;
+            prev_k = k;
+            while (r > 15) {
+              ++histo[0xf0];
+              r -= 16;
+            }
+            int temp = block[k];
+            temp = (temp < 0 ? -temp : temp) >> Al;
+            int nbits = jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1;
+            ++histo[(r << 4u) + nbits];
+          } while (sig_mask != 0);
+          if (prev_k < Se) {
+            ++eob_run;
+            if (eob_run == 0x7FFF) emit_eob_run();
+          }
+        }
+        --restarts_to_go;
+      }
+    }
+  }
+  if (eob_run > 0) emit_eob_run();
+}
+
+void CollectACProgressiveHistSIMD(j_compress_ptr cinfo, int scan_index,
+                                  uint64_t* histo) {
+  const int Al = cinfo->scan_info[scan_index].Al;
+  if (Al == 0) {
+    CollectACProgressiveHistImpl<0>(cinfo, scan_index, histo);
+  } else if (Al <= 14) {
+    CollectACProgressiveHistImpl<1>(cinfo, scan_index, histo);
+  } else {
+    CollectACProgressiveHistImpl<2>(cinfo, scan_index, histo);
+  }
+}
+
+template <int kAlMode>
+void CollectACRefinementHistImpl(j_compress_ptr cinfo, int scan_index,
+                                 uint64_t* JPEGLI_RESTRICT histo) {
+  jpeg_comp_master* m = cinfo->master;
+  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
+  const int comp_idx = scan_info->component_index[0];
+  const jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+  const int Al = scan_info->Al;
+  const int Ss = scan_info->Ss;
+  const int Se = scan_info->Se;
+  const size_t restart_interval = m->scan_token_info[scan_index].restart_interval;
+  int restarts_to_go = restart_interval;
+  int eob_run = 0;
+  int eob_refbits = 0;
+  const auto flush_eob = [&]() {
+    int nbits = jpegli::FloorLog2Nonzero<uint32_t>(eob_run);
+    ++histo[nbits << 4u];
+    eob_run = 0;
+    eob_refbits = 0;
+  };
+  const uint64_t range_mask =
+      ((~uint64_t{0}) >> (63 - Se)) & ((~uint64_t{0}) << Ss);
+  for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+    JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
+        reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx], by,
+        1, FALSE);
+    const JDIMENSION width_in_blocks = comp->width_in_blocks;
+    for (JDIMENSION bx = 0; bx < width_in_blocks; ++bx) {
+      if (restart_interval > 0 && restarts_to_go == 0) {
+        if (eob_run > 0) flush_eob();
+        restarts_to_go = restart_interval;
+      }
+      const coeff_t* block = &blocks[0][bx][0];
+      uint64_t sig_mask =
+          ComputeBlockSigMaskMode<kAlMode, false>(block, Al, nullptr) &
+          range_mask;
+      int pending_zrls = 0;
+      int block_nref = 0;
+      int r = 0;
+      if (sig_mask == 0) {
+        r = 1;
+      } else {
+        int prev_k = Ss - 1;
+        do {
+          int k = static_cast<int>(Num0BitsBelowLS1Bit_Nonzero(sig_mask));
+          sig_mask &= sig_mask - 1;
+          r += k - prev_k - 1;
+          prev_k = k;
+          int absval = block[k];
+          const int mask = absval >> (8 * sizeof(int) - 1);
+          absval += mask;
+          absval ^= mask;
+          absval >>= Al;
+          while (r > 15) {
+            ++pending_zrls;
+            r -= 16;
+          }
+          if (absval > 1) {
+            ++block_nref;
+            continue;
+          }
+          if (eob_run > 0) flush_eob();
+          if (pending_zrls > 0) {
+            histo[0xf0] += pending_zrls;
+            pending_zrls = 0;
+          }
+          ++histo[(r << 4u) + 1];
+          block_nref = 0;
+          r = 0;
+        } while (sig_mask != 0);
+        r += Se - prev_k;
+      }
+      if (r > 0 || block_nref > 0) {
+        if (eob_run > 0 && eob_refbits + block_nref > 255) {
+          flush_eob();
+        }
+        ++eob_run;
+        eob_refbits += block_nref;
+        if (eob_run == 0x7fff) {
+          flush_eob();
+        }
+      }
+      --restarts_to_go;
+    }
+  }
+  if (eob_run > 0) flush_eob();
+}
+
+void CollectACRefinementHistSIMD(j_compress_ptr cinfo, int scan_index,
+                                 uint64_t* histo) {
+  const int Al = cinfo->scan_info[scan_index].Al;
+  if (Al == 0) {
+    CollectACRefinementHistImpl<0>(cinfo, scan_index, histo);
+  } else if (Al <= 14) {
+    CollectACRefinementHistImpl<1>(cinfo, scan_index, histo);
+  } else {
+    CollectACRefinementHistImpl<2>(cinfo, scan_index, histo);
+  }
+}
+
+void CollectSequentialBlockHistSIMD(const coeff_t* JPEGLI_RESTRICT block,
+                                    int last_dc,
+                                    uint64_t* JPEGLI_RESTRICT dc_histo,
+                                    uint64_t* JPEGLI_RESTRICT ac_histo) {
+  int temp = static_cast<int>(block[0]) - last_dc;
+  if (temp == 0) {
+    ++dc_histo[0];
+  } else {
+    if (temp < 0) temp = -temp;
+    ++dc_histo[jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1];
+  }
+  uint64_t sig_mask =
+      ComputeBlockSigMaskMode<0, false>(block, 0, nullptr) & ~uint64_t{1};
+  if (sig_mask == 0) {
+    ++ac_histo[0];
+  } else {
+    int prev_k = 0;
+    do {
+      int k = static_cast<int>(Num0BitsBelowLS1Bit_Nonzero(sig_mask));
+      sig_mask &= sig_mask - 1;
+      int r = k - prev_k - 1;
+      prev_k = k;
+      while (r > 15) {
+        ++ac_histo[0xf0];
+        r -= 16;
+      }
+      temp = block[k];
+      if (temp < 0) temp = -temp;
+      int ac_nbits = jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1;
+      ++ac_histo[(r << 4u) + ac_nbits];
+    } while (sig_mask != 0);
+    if (prev_k < 63) {
+      ++ac_histo[0];
+    }
+  }
+}
+
+template <int kAlMode>
+void WriteACProgressiveDirectImpl(j_compress_ptr cinfo, int scan_index) {
+  jpeg_comp_master* m = cinfo->master;
+  JpegBitWriter* bw = &m->bw;
+  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
+  const int comp_idx = scan_info->component_index[0];
+  const jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+  const int Al = scan_info->Al;
+  const int Ss = scan_info->Ss;
+  const int Se = scan_info->Se;
+  const size_t restart_interval = m->scan_token_info[scan_index].restart_interval;
+  int restarts_to_go = restart_interval;
+  int next_restart_marker = 0;
+  const HuffmanCodeTable* code =
+      &m->coding_tables[m->context_map[m->ac_ctx_offset[scan_index]]];
+  const int* depths = code->depth;
+  const int* codes = code->code;
+  const size_t flush_limit = bw->len > 1024 ? bw->len - 1024 : 0;
+  uint64_t put_buffer = bw->put_buffer;
+  int free_bits = bw->free_bits;
+  size_t pos = bw->pos;
+  uint8_t* data = bw->data;
+  bool healthy = bw->healthy;
+  int eob_run = 0;
+
+  const auto flush_bw = [&]() {
+    bw->put_buffer = put_buffer;
+    bw->free_bits = free_bits;
+    bw->pos = pos;
+    bw->healthy = healthy;
+    if (!EmptyBitWriterBuffer(bw)) {
+      JPEGLI_ERROR("Output suspension is not supported in finish_compress");
+    }
+    pos = bw->pos;
+  };
+  const auto emit_eob_run = [&]() {
+    int nbits = jpegli::FloorLog2Nonzero<uint32_t>(eob_run);
+    int symbol = nbits << 4u;
+    int bits = eob_run & ((1 << nbits) - 1);
+    WriteBitsLocal(put_buffer, free_bits, data, pos, healthy, depths[symbol],
+                   codes[symbol] | bits);
+    eob_run = 0;
+  };
+  const auto emit_restart = [&]() {
+    if (eob_run > 0) emit_eob_run();
+    bw->put_buffer = put_buffer;
+    bw->free_bits = free_bits;
+    bw->pos = pos;
+    bw->healthy = healthy;
+    JumpToByteBoundary(bw);
+    bw->data[bw->pos++] = 0xFF;
+    bw->data[bw->pos++] = 0xD0 + next_restart_marker;
+    next_restart_marker = (next_restart_marker + 1) & 0x7;
+    put_buffer = bw->put_buffer;
+    free_bits = bw->free_bits;
+    pos = bw->pos;
+    if (JPEGLI_UNLIKELY(pos >= flush_limit)) flush_bw();
+  };
+
+  const uint64_t range_mask =
+      ((~uint64_t{0}) >> (63 - Se)) & ((~uint64_t{0}) << Ss);
+  const bool short_band = (Se - Ss < 4);
+  for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+    JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
+        reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx], by,
+        1, FALSE);
+    const JDIMENSION width_in_blocks = comp->width_in_blocks;
+    if (short_band) {
+      for (JDIMENSION bx = 0; bx < width_in_blocks; ++bx) {
+        if (JPEGLI_UNLIKELY(pos >= flush_limit)) flush_bw();
+        if (restart_interval > 0 && restarts_to_go == 0) {
+          emit_restart();
+          restarts_to_go = restart_interval;
+        }
+        const coeff_t* block = &blocks[0][bx][0];
+        int r = 0;
+        for (int k = Ss; k <= Se; ++k) {
+          int temp = block[k];
+          if (temp == 0) {
+            r++;
+            continue;
+          }
+          int temp2;
+          if (temp < 0) {
+            temp = (-temp) >> Al;
+            temp2 = ~temp;
+          } else {
+            temp >>= Al;
+            temp2 = temp;
+          }
+          if (temp == 0) {
+            r++;
+            continue;
+          }
+          if (eob_run > 0) emit_eob_run();
+          int nbits = jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1;
+          int symbol = (r << 4u) + nbits;
+          int bits = temp2 & ((1 << nbits) - 1);
+          WriteBitsLocal(put_buffer, free_bits, data, pos, healthy,
+                         depths[symbol], codes[symbol] | bits);
+          r = 0;
+        }
+        if (r > 0) {
+          ++eob_run;
+          if (eob_run == 0x7FFF) emit_eob_run();
+        }
+        --restarts_to_go;
+      }
+    } else {
+      for (JDIMENSION bx = 0; bx < width_in_blocks; ++bx) {
+        if (JPEGLI_UNLIKELY(pos >= flush_limit)) flush_bw();
+        if (restart_interval > 0 && restarts_to_go == 0) {
+          emit_restart();
+          restarts_to_go = restart_interval;
+        }
+        const coeff_t* block = &blocks[0][bx][0];
+        uint64_t sig_mask =
+            ComputeBlockSigMaskMode<kAlMode, false>(block, Al, nullptr) &
+            range_mask;
+        if (sig_mask == 0) {
+          ++eob_run;
+          if (eob_run == 0x7FFF) emit_eob_run();
+        } else {
+          if (eob_run > 0) emit_eob_run();
+          int prev_k = Ss - 1;
+          do {
+            int k = static_cast<int>(Num0BitsBelowLS1Bit_Nonzero(sig_mask));
+            sig_mask &= sig_mask - 1;
+            int r = k - prev_k - 1;
+            prev_k = k;
+            while (r > 15) {
+              WriteBitsLocal(put_buffer, free_bits, data, pos, healthy,
+                             depths[0xf0], codes[0xf0]);
+              r -= 16;
+            }
+            int temp = block[k];
+            int temp2;
+            if (temp < 0) {
+              temp = (-temp) >> Al;
+              temp2 = ~temp;
+            } else {
+              temp >>= Al;
+              temp2 = temp;
+            }
+            int nbits = jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1;
+            int symbol = (r << 4u) + nbits;
+            int bits = temp2 & ((1 << nbits) - 1);
+            WriteBitsLocal(put_buffer, free_bits, data, pos, healthy,
+                           depths[symbol], codes[symbol] | bits);
+          } while (sig_mask != 0);
+          if (prev_k < Se) {
+            ++eob_run;
+            if (eob_run == 0x7FFF) emit_eob_run();
+          }
+        }
+        --restarts_to_go;
+      }
+    }
+  }
+  if (eob_run > 0) {
+    if (JPEGLI_UNLIKELY(pos >= flush_limit)) flush_bw();
+    emit_eob_run();
+  }
+  bw->put_buffer = put_buffer;
+  bw->free_bits = free_bits;
+  bw->pos = pos;
+  bw->healthy = healthy;
+}
+
+void WriteACProgressiveDirectSIMD(j_compress_ptr cinfo, int scan_index) {
+  const int Al = cinfo->scan_info[scan_index].Al;
+  if (Al == 0) {
+    WriteACProgressiveDirectImpl<0>(cinfo, scan_index);
+  } else if (Al <= 14) {
+    WriteACProgressiveDirectImpl<1>(cinfo, scan_index);
+  } else {
+    WriteACProgressiveDirectImpl<2>(cinfo, scan_index);
+  }
+}
+
+template <int kAlMode>
+void WriteACRefinementDirectImpl(j_compress_ptr cinfo, int scan_index) {
+  jpeg_comp_master* m = cinfo->master;
+  JpegBitWriter* bw = &m->bw;
+  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
+  const int comp_idx = scan_info->component_index[0];
+  const jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+  const int Al = scan_info->Al;
+  const int Ss = scan_info->Ss;
+  const int Se = scan_info->Se;
+  const size_t restart_interval = m->scan_token_info[scan_index].restart_interval;
+  int restarts_to_go = restart_interval;
+  int next_restart_marker = 0;
+  const HuffmanCodeTable* code =
+      &m->coding_tables[m->context_map[m->ac_ctx_offset[scan_index]]];
+  const int* depths = code->depth;
+  const int* codes = code->code;
+  const size_t flush_limit = bw->len > 1024 ? bw->len - 1024 : 0;
+  uint64_t put_buffer = bw->put_buffer;
+  int free_bits = bw->free_bits;
+  size_t pos = bw->pos;
+  uint8_t* data = bw->data;
+  bool healthy = bw->healthy;
+
+  int eob_run = 0;
+  int eob_refbits = 0;
+  uint8_t eob_refbits_buf[320];
+
+  const auto flush_bw = [&]() {
+    bw->put_buffer = put_buffer;
+    bw->free_bits = free_bits;
+    bw->pos = pos;
+    bw->healthy = healthy;
+    if (!EmptyBitWriterBuffer(bw)) {
+      JPEGLI_ERROR("Output suspension is not supported in finish_compress");
+    }
+    pos = bw->pos;
+  };
+  const auto flush_eob = [&]() {
+    if (JPEGLI_UNLIKELY(pos >= flush_limit)) flush_bw();
+    int nbits = jpegli::FloorLog2Nonzero<uint32_t>(eob_run);
+    int symbol = nbits << 4u;
+    uint16_t bits = nbits > 0 ? static_cast<uint16_t>(eob_run & ((1 << nbits) - 1)) : 0;
+    WriteBitsLocal(put_buffer, free_bits, data, pos, healthy, depths[symbol],
+                   codes[symbol] | bits);
+    if (eob_refbits > 0) {
+      WriteRefBitsLocal(put_buffer, free_bits, data, pos, eob_refbits_buf,
+                        eob_refbits);
+    }
+    eob_run = 0;
+    eob_refbits = 0;
+  };
+
+  const uint64_t range_mask =
+      ((~uint64_t{0}) >> (63 - Se)) & ((~uint64_t{0}) << Ss);
+  for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+    JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
+        reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx], by,
+        1, FALSE);
+    const JDIMENSION width_in_blocks = comp->width_in_blocks;
+    for (JDIMENSION bx = 0; bx < width_in_blocks; ++bx) {
+      if (JPEGLI_UNLIKELY(pos >= flush_limit)) flush_bw();
+      if (restart_interval > 0 && restarts_to_go == 0) {
+        if (eob_run > 0) flush_eob();
+        bw->put_buffer = put_buffer;
+        bw->free_bits = free_bits;
+        bw->pos = pos;
+        bw->healthy = healthy;
+        JumpToByteBoundary(bw);
+        bw->data[bw->pos++] = 0xFF;
+        bw->data[bw->pos++] = 0xD0 + next_restart_marker;
+        next_restart_marker = (next_restart_marker + 1) & 0x7;
+        put_buffer = bw->put_buffer;
+        free_bits = bw->free_bits;
+        pos = bw->pos;
+        if (JPEGLI_UNLIKELY(pos >= flush_limit)) flush_bw();
+        restarts_to_go = restart_interval;
+      }
+      const coeff_t* block = &blocks[0][bx][0];
+      uint64_t sig_mask =
+          ComputeBlockSigMaskMode<kAlMode, false>(block, Al, nullptr) &
+          range_mask;
+      uint8_t block_refbits[64];
+      uint8_t zrl_refcounts[4];
+      int num_zrls = 0;
+      int block_nref = 0;
+      int cur_nref = 0;
+      int r = 0;
+      if (sig_mask == 0) {
+        r = 1;
+      } else {
+        int prev_k = Ss - 1;
+        do {
+          int k = static_cast<int>(Num0BitsBelowLS1Bit_Nonzero(sig_mask));
+          sig_mask &= sig_mask - 1;
+          r += k - prev_k - 1;
+          prev_k = k;
+          int absval = block[k];
+          const int mask = absval >> (8 * sizeof(int) - 1);
+          absval += mask;
+          absval ^= mask;
+          absval >>= Al;
+          while (r > 15) {
+            zrl_refcounts[num_zrls++] = static_cast<uint8_t>(cur_nref);
+            cur_nref = 0;
+            r -= 16;
+          }
+          if (absval > 1) {
+            block_refbits[block_nref++] = static_cast<uint8_t>(absval & 1u);
+            ++cur_nref;
+            continue;
+          }
+          if (eob_run > 0) flush_eob();
+          int rb_pos = 0;
+          for (int z = 0; z < num_zrls; ++z) {
+            WriteBitsLocal(put_buffer, free_bits, data, pos, healthy,
+                           depths[0xf0], codes[0xf0]);
+            int zref = zrl_refcounts[z];
+            if (zref > 0) {
+              WriteRefBitsLocal(put_buffer, free_bits, data, pos,
+                                block_refbits + rb_pos, zref);
+              rb_pos += zref;
+            }
+          }
+          int symbol = (r << 4u) + 1;
+          uint16_t sign_bit = static_cast<uint16_t>(mask + 1);
+          WriteBitsLocal(put_buffer, free_bits, data, pos, healthy,
+                         depths[symbol], codes[symbol] | sign_bit);
+          if (cur_nref > 0) {
+            WriteRefBitsLocal(put_buffer, free_bits, data, pos,
+                              block_refbits + rb_pos, cur_nref);
+          }
+          num_zrls = 0;
+          block_nref = 0;
+          cur_nref = 0;
+          r = 0;
+        } while (sig_mask != 0);
+        r += Se - prev_k;
+      }
+      if (r > 0 || block_nref > 0) {
+        if (eob_run > 0 && eob_refbits + block_nref > 255) {
+          flush_eob();
+        }
+        if (block_nref > 0) {
+          memcpy(eob_refbits_buf + eob_refbits, block_refbits, block_nref);
+          eob_refbits += block_nref;
+        }
+        ++eob_run;
+        if (eob_run == 0x7fff) {
+          flush_eob();
+        }
+      }
+      --restarts_to_go;
+    }
+  }
+  if (eob_run > 0) flush_eob();
+  bw->put_buffer = put_buffer;
+  bw->free_bits = free_bits;
+  bw->pos = pos;
+  bw->healthy = healthy;
+}
+
+void WriteACRefinementDirectSIMD(j_compress_ptr cinfo, int scan_index) {
+  const int Al = cinfo->scan_info[scan_index].Al;
+  if (Al == 0) {
+    WriteACRefinementDirectImpl<0>(cinfo, scan_index);
+  } else if (Al <= 14) {
+    WriteACRefinementDirectImpl<1>(cinfo, scan_index);
+  } else {
+    WriteACRefinementDirectImpl<2>(cinfo, scan_index);
+  }
+}
+
+void WriteSequentialBlockDirectSIMD(const coeff_t* JPEGLI_RESTRICT block,
+                                    int last_dc,
+                                    const HuffmanCodeTable* dc_code,
+                                    const HuffmanCodeTable* ac_code,
+                                    uint64_t& put_buffer, int& free_bits,
+                                    uint8_t* JPEGLI_RESTRICT data, size_t& pos,
+                                    bool& healthy) {
+  int temp = static_cast<int>(block[0]) - last_dc;
+  if (temp == 0) {
+    WriteBitsLocal(put_buffer, free_bits, data, pos, healthy, dc_code->depth[0],
+                   dc_code->code[0]);
+  } else {
+    int temp2 = temp;
+    if (temp < 0) {
+      temp = -temp;
+      temp2--;
+    }
+    int dc_nbits = jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1;
+    int dc_bits = temp2 & ((1 << dc_nbits) - 1);
+    WriteBitsLocal(put_buffer, free_bits, data, pos, healthy,
+                   dc_code->depth[dc_nbits],
+                   dc_code->code[dc_nbits] | dc_bits);
+  }
+  uint64_t sig_mask =
+      ComputeBlockSigMaskMode<0, false>(block, 0, nullptr) & ~uint64_t{1};
+  const int* ac_depths = ac_code->depth;
+  const int* ac_codes = ac_code->code;
+  if (sig_mask == 0) {
+    WriteBitsLocal(put_buffer, free_bits, data, pos, healthy, ac_depths[0],
+                   ac_codes[0]);
+  } else {
+    int prev_k = 0;
+    do {
+      int k = static_cast<int>(Num0BitsBelowLS1Bit_Nonzero(sig_mask));
+      sig_mask &= sig_mask - 1;
+      int r = k - prev_k - 1;
+      prev_k = k;
+      while (r > 15) {
+        WriteBitsLocal(put_buffer, free_bits, data, pos, healthy,
+                       ac_depths[0xf0], ac_codes[0xf0]);
+        r -= 16;
+      }
+      temp = block[k];
+      int temp2;
+      if (temp < 0) {
+        temp = -temp;
+        temp2 = ~temp;
+      } else {
+        temp2 = temp;
+      }
+      int ac_nbits = jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1;
+      int ac_bits = temp2 & ((1 << ac_nbits) - 1);
+      int symbol = (r << 4u) + ac_nbits;
+      WriteBitsLocal(put_buffer, free_bits, data, pos, healthy,
+                     ac_depths[symbol], ac_codes[symbol] | ac_bits);
+    } while (sig_mask != 0);
+    if (prev_k < 63) {
+      WriteBitsLocal(put_buffer, free_bits, data, pos, healthy, ac_depths[0],
+                     ac_codes[0]);
+    }
+  }
+}
+
 // NOLINTNEXTLINE(google-readability-namespace-comments)
 }  // namespace HWY_NAMESPACE
 }  // namespace jpegli
@@ -505,7 +1173,7 @@ size_t EstimateNumTokens(j_compress_ptr cinfo, size_t mcu_y, size_t ysize_mcus,
                          size_t num_tokens, size_t max_per_row) {
   size_t estimate;
   if (mcu_y == 0) {
-    estimate = 16 * max_per_row;
+    estimate = 4 * max_per_row;
   } else {
     estimate = (4 * ysize_mcus * num_tokens) / (3 * mcu_y);
   }
@@ -520,6 +1188,12 @@ namespace {
 HWY_EXPORT(ComputeTokensSequential);
 HWY_EXPORT(TokenizeACProgressiveScanSIMD);
 HWY_EXPORT(TokenizeACRefinementScanSIMD);
+HWY_EXPORT(CollectACProgressiveHistSIMD);
+HWY_EXPORT(CollectACRefinementHistSIMD);
+HWY_EXPORT(CollectSequentialBlockHistSIMD);
+HWY_EXPORT(WriteACProgressiveDirectSIMD);
+HWY_EXPORT(WriteACRefinementDirectSIMD);
+HWY_EXPORT(WriteSequentialBlockDirectSIMD);
 
 void TokenizeProgressiveDC(const coeff_t* coeffs, int context, int Al,
                            coeff_t* last_dc_coeff, Token** next_token) {
@@ -958,20 +1632,18 @@ void CopyHuffmanTables(j_compress_ptr cinfo) {
   }
 }
 
-void OptimizeHuffmanCodes(j_compress_ptr cinfo) {
-  jpeg_comp_master* m = cinfo->master;
-  // Build DC and AC histograms.
-  std::vector<Histogram> histograms(m->num_contexts);
-  BuildHistograms(cinfo, histograms.data());
+namespace {
 
+void FinalizeHuffmanCodesFromHistograms(j_compress_ptr cinfo,
+                                        const Histogram* histograms) {
+  jpeg_comp_master* m = cinfo->master;
   // Cluster DC histograms.
   JpegClusteredHistograms dc_clusters;
-  ClusterJpegHistograms(cinfo, histograms.data(), cinfo->num_components,
-                        &dc_clusters);
+  ClusterJpegHistograms(cinfo, histograms, cinfo->num_components, &dc_clusters);
 
   // Cluster AC histograms.
   JpegClusteredHistograms ac_clusters;
-  ClusterJpegHistograms(cinfo, histograms.data() + 4, m->num_contexts - 4,
+  ClusterJpegHistograms(cinfo, histograms + 4, m->num_contexts - 4,
                         &ac_clusters);
 
   // Create Huffman tables and slot ids clusters.
@@ -1002,6 +1674,243 @@ void OptimizeHuffmanCodes(j_compress_ptr cinfo) {
     } else if (i >= 4) {
       m->context_map[i] = num_dc_huff + ac_clusters.histogram_indexes[i - 4];
     }
+  }
+}
+
+void CollectDCOrSequentialScanHist(j_compress_ptr cinfo, int scan_index,
+                                   Histogram* histograms) {
+  jpeg_comp_master* m = cinfo->master;
+  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
+  const ScanTokenInfo& sti = m->scan_token_info[scan_index];
+  if (scan_info->Ah > 0) {
+    // DC refinement scan uses no Huffman symbols.
+    return;
+  }
+  const int ac_ctx_offset = m->ac_ctx_offset[scan_index];
+  const size_t restart_interval = sti.restart_interval;
+  int restarts_to_go = restart_interval;
+  coeff_t last_dc_coeff[MAX_COMPS_IN_SCAN] = {0};
+  const bool is_interleaved = (scan_info->comps_in_scan > 1);
+  const bool is_progressive = FROM_JPEGLI_BOOL(cinfo->progressive_mode);
+  const int Al = scan_info->Al;
+  HWY_ALIGN constexpr coeff_t kSinkBlock[DCTSIZE2] = {0};
+  JBLOCKARRAY blocks[MAX_COMPS_IN_SCAN];
+  for (size_t mcu_y = 0; mcu_y < sti.MCU_rows_in_scan; ++mcu_y) {
+    for (int i = 0; i < scan_info->comps_in_scan; ++i) {
+      int comp_idx = scan_info->component_index[i];
+      jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+      int n_blocks_y = is_interleaved ? comp->v_samp_factor : 1;
+      int by0 = mcu_y * n_blocks_y;
+      int max_block_rows =
+          std::min<int>(n_blocks_y, comp->height_in_blocks - by0);
+      blocks[i] = (*cinfo->mem->access_virt_barray)(
+          reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx],
+          by0, max_block_rows, FALSE);
+    }
+    for (size_t mcu_x = 0; mcu_x < sti.MCUs_per_row; ++mcu_x) {
+      if (restart_interval > 0 && restarts_to_go == 0) {
+        restarts_to_go = restart_interval;
+        memset(last_dc_coeff, 0, sizeof(last_dc_coeff));
+      }
+      for (int i = 0; i < scan_info->comps_in_scan; ++i) {
+        int comp_idx = scan_info->component_index[i];
+        jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+        int n_blocks_y = is_interleaved ? comp->v_samp_factor : 1;
+        int n_blocks_x = is_interleaved ? comp->h_samp_factor : 1;
+        for (int iy = 0; iy < n_blocks_y; ++iy) {
+          for (int ix = 0; ix < n_blocks_x; ++ix) {
+            size_t block_y = mcu_y * n_blocks_y + iy;
+            size_t block_x = mcu_x * n_blocks_x + ix;
+            const coeff_t* block = (block_x >= comp->width_in_blocks ||
+                                    block_y >= comp->height_in_blocks)
+                                       ? kSinkBlock
+                                       : &blocks[i][iy][block_x][0];
+            if (!is_progressive) {
+              HWY_DYNAMIC_DISPATCH(CollectSequentialBlockHistSIMD)
+              (block, last_dc_coeff[i], histograms[comp_idx].count,
+               histograms[ac_ctx_offset + i].count);
+              last_dc_coeff[i] = block[0];
+            } else {
+              int temp2 = block[0] >> Al;
+              int temp = temp2 - last_dc_coeff[i];
+              last_dc_coeff[i] = temp2;
+              if (temp < 0) temp = -temp;
+              int nbits =
+                  temp == 0 ? 0 : (jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1);
+              ++histograms[comp_idx].count[nbits];
+            }
+          }
+        }
+      }
+      --restarts_to_go;
+    }
+  }
+}
+
+void WriteDCOrSequentialScanDirect(j_compress_ptr cinfo, int scan_index) {
+  jpeg_comp_master* m = cinfo->master;
+  JpegBitWriter* bw = &m->bw;
+  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
+  const ScanTokenInfo& sti = m->scan_token_info[scan_index];
+  const int ac_ctx_offset = m->ac_ctx_offset[scan_index];
+  const size_t restart_interval = sti.restart_interval;
+  int restarts_to_go = restart_interval;
+  int next_restart_marker = 0;
+  coeff_t last_dc_coeff[MAX_COMPS_IN_SCAN] = {0};
+  const bool is_interleaved = (scan_info->comps_in_scan > 1);
+  const bool is_progressive = FROM_JPEGLI_BOOL(cinfo->progressive_mode);
+  const int Ah = scan_info->Ah;
+  const int Al = scan_info->Al;
+  HWY_ALIGN constexpr coeff_t kSinkBlock[DCTSIZE2] = {0};
+  const size_t flush_limit = bw->len > 1024 ? bw->len - 1024 : 0;
+  uint64_t put_buffer = bw->put_buffer;
+  int free_bits = bw->free_bits;
+  size_t pos = bw->pos;
+  uint8_t* data = bw->data;
+  bool healthy = bw->healthy;
+  const auto flush_bw = [&]() {
+    bw->put_buffer = put_buffer;
+    bw->free_bits = free_bits;
+    bw->pos = pos;
+    bw->healthy = healthy;
+    if (!EmptyBitWriterBuffer(bw)) {
+      JPEGLI_ERROR("Output suspension is not supported in finish_compress");
+    }
+    pos = bw->pos;
+  };
+  JBLOCKARRAY blocks[MAX_COMPS_IN_SCAN];
+  for (size_t mcu_y = 0; mcu_y < sti.MCU_rows_in_scan; ++mcu_y) {
+    for (int i = 0; i < scan_info->comps_in_scan; ++i) {
+      int comp_idx = scan_info->component_index[i];
+      jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+      int n_blocks_y = is_interleaved ? comp->v_samp_factor : 1;
+      int by0 = mcu_y * n_blocks_y;
+      int max_block_rows =
+          std::min<int>(n_blocks_y, comp->height_in_blocks - by0);
+      blocks[i] = (*cinfo->mem->access_virt_barray)(
+          reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx],
+          by0, max_block_rows, FALSE);
+    }
+    for (size_t mcu_x = 0; mcu_x < sti.MCUs_per_row; ++mcu_x) {
+      if (JPEGLI_UNLIKELY(pos >= flush_limit)) flush_bw();
+      if (restart_interval > 0 && restarts_to_go == 0) {
+        restarts_to_go = restart_interval;
+        memset(last_dc_coeff, 0, sizeof(last_dc_coeff));
+        bw->put_buffer = put_buffer;
+        bw->free_bits = free_bits;
+        bw->pos = pos;
+        bw->healthy = healthy;
+        JumpToByteBoundary(bw);
+        bw->data[bw->pos++] = 0xFF;
+        bw->data[bw->pos++] = 0xD0 + next_restart_marker;
+        next_restart_marker = (next_restart_marker + 1) & 0x7;
+        put_buffer = bw->put_buffer;
+        free_bits = bw->free_bits;
+        pos = bw->pos;
+        if (JPEGLI_UNLIKELY(pos >= flush_limit)) flush_bw();
+      }
+      for (int i = 0; i < scan_info->comps_in_scan; ++i) {
+        int comp_idx = scan_info->component_index[i];
+        jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+        int n_blocks_y = is_interleaved ? comp->v_samp_factor : 1;
+        int n_blocks_x = is_interleaved ? comp->h_samp_factor : 1;
+        const HuffmanCodeTable* dc_code =
+            Ah == 0 ? &m->coding_tables[m->context_map[comp_idx]] : nullptr;
+        const HuffmanCodeTable* ac_code =
+            !is_progressive
+                ? &m->coding_tables[m->context_map[ac_ctx_offset + i]]
+                : nullptr;
+        for (int iy = 0; iy < n_blocks_y; ++iy) {
+          for (int ix = 0; ix < n_blocks_x; ++ix) {
+            if (JPEGLI_UNLIKELY(pos >= flush_limit)) flush_bw();
+            size_t block_y = mcu_y * n_blocks_y + iy;
+            size_t block_x = mcu_x * n_blocks_x + ix;
+            const coeff_t* block = (block_x >= comp->width_in_blocks ||
+                                    block_y >= comp->height_in_blocks)
+                                       ? kSinkBlock
+                                       : &blocks[i][iy][block_x][0];
+            if (!is_progressive) {
+              HWY_DYNAMIC_DISPATCH(WriteSequentialBlockDirectSIMD)
+              (block, last_dc_coeff[i], dc_code, ac_code, put_buffer, free_bits,
+               data, pos, healthy);
+              last_dc_coeff[i] = block[0];
+            } else if (Ah == 0) {
+              int temp2 = block[0] >> Al;
+              int temp = temp2 - last_dc_coeff[i];
+              last_dc_coeff[i] = temp2;
+              temp2 = temp;
+              if (temp < 0) {
+                temp = -temp;
+                temp2--;
+              }
+              int nbits =
+                  temp == 0 ? 0 : (jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1);
+              int bits = temp2 & ((1 << nbits) - 1);
+              WriteBitsLocal(put_buffer, free_bits, data, pos, healthy,
+                             dc_code->depth[nbits],
+                             dc_code->code[nbits] | bits);
+            } else {
+              WriteBitsNonZeroLocal(put_buffer, free_bits, data, pos, 1,
+                                    (block[0] >> Al) & 1);
+            }
+          }
+        }
+      }
+      --restarts_to_go;
+    }
+  }
+  bw->put_buffer = put_buffer;
+  bw->free_bits = free_bits;
+  bw->pos = pos;
+  bw->healthy = healthy;
+}
+
+}  // namespace
+
+void OptimizeHuffmanCodes(j_compress_ptr cinfo) {
+  jpeg_comp_master* m = cinfo->master;
+  std::vector<Histogram> histograms(m->num_contexts);
+  BuildHistograms(cinfo, histograms.data());
+  FinalizeHuffmanCodesFromHistograms(cinfo, histograms.data());
+}
+
+void OptimizeHuffmanCodesDirect(j_compress_ptr cinfo) {
+  jpeg_comp_master* m = cinfo->master;
+  std::vector<Histogram> histograms(m->num_contexts);
+  for (int i = 0; i < cinfo->num_scans; ++i) {
+    const jpeg_scan_info* si = &cinfo->scan_info[i];
+    if (si->Ss > 0) {
+      uint64_t* histo = histograms[m->ac_ctx_offset[i]].count;
+      if (si->Ah == 0) {
+        HWY_DYNAMIC_DISPATCH(CollectACProgressiveHistSIMD)(cinfo, i, histo);
+      } else {
+        HWY_DYNAMIC_DISPATCH(CollectACRefinementHistSIMD)(cinfo, i, histo);
+      }
+    } else {
+      CollectDCOrSequentialScanHist(cinfo, i, histograms.data());
+    }
+  }
+  FinalizeHuffmanCodesFromHistograms(cinfo, histograms.data());
+}
+
+void WriteScanDataDirect(j_compress_ptr cinfo, int scan_index) {
+  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
+  JpegBitWriter* bw = &cinfo->master->bw;
+  if (scan_info->Ss > 0) {
+    if (scan_info->Ah == 0) {
+      HWY_DYNAMIC_DISPATCH(WriteACProgressiveDirectSIMD)(cinfo, scan_index);
+    } else {
+      HWY_DYNAMIC_DISPATCH(WriteACRefinementDirectSIMD)(cinfo, scan_index);
+    }
+  } else {
+    WriteDCOrSequentialScanDirect(cinfo, scan_index);
+  }
+  if (!bw->healthy) {
+    JPEGLI_ERROR("Unknown Huffman coded symbol found in scan %d", scan_index);
+  }
+  JumpToByteBoundary(bw);
+  if (!EmptyBitWriterBuffer(bw)) {
+    JPEGLI_ERROR("Output suspension is not supported in finish_compress");
   }
 }
 

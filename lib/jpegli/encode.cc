@@ -387,7 +387,14 @@ void ProcessCompressionParams(j_compress_ptr cinfo) {
     sti->num_restarts = sti->restart_interval > 0
                             ? DivCeil(num_MCUs, sti->restart_interval)
                             : 1;
-    sti->restarts = Allocate<size_t>(cinfo, sti->num_restarts, JPOOL_IMAGE);
+    // Only streaming optimize_coding mode uses sti->restarts via WriteTokens;
+    // non-streaming modes track restarts directly without a restarts array.
+    if (cinfo->global_state != kEncWriteCoeffs &&
+        cinfo->restart_interval == 0 && cinfo->restart_in_rows == 0 &&
+        cinfo->num_scans == 1 && m->psnr_target == 0 &&
+        cinfo->optimize_coding) {
+      sti->restarts = Allocate<size_t>(cinfo, sti->num_restarts, JPOOL_IMAGE);
+    }
   }
   m->num_contexts = 4 + num_ac_contexts;
 }
@@ -412,7 +419,9 @@ bool IsStreamingSupported(j_compress_ptr cinfo) {
 void AllocateBuffers(j_compress_ptr cinfo) {
   jpeg_comp_master* m = cinfo->master;
   memset(m->last_dc_coeff, 0, sizeof(m->last_dc_coeff));
-  if (!IsStreamingSupported(cinfo) || cinfo->optimize_coding) {
+  // Non-streaming modes (progressive, transcoding, restarts) encode directly
+  // from coeff_buffers in 2 passes and do not allocate token_arrays.
+  if (IsStreamingSupported(cinfo) && cinfo->optimize_coding) {
     int ysize_blocks = DivCeil(cinfo->image_height, DCTSIZE);
     int num_arrays = cinfo->num_scans * ysize_blocks;
     m->token_arrays = Allocate<TokenArray>(cinfo, num_arrays, JPOOL_IMAGE);
@@ -429,6 +438,7 @@ void AllocateBuffers(j_compress_ptr cinfo) {
   size_t total_iMCU_cols = DivCeil(cinfo->image_width, iMCU_width);
   size_t xsize_full = total_iMCU_cols * iMCU_width;
   size_t ysize_full = 3 * iMCU_height;
+  memset(m->input_buffer, 0, sizeof(m->input_buffer));
   memset(m->input_rgb, 0, sizeof(m->input_rgb));
   memset(m->sharpyuv_workspace, 0, sizeof(m->sharpyuv_workspace));
   const bool active_sharpyuv =
@@ -437,15 +447,23 @@ void AllocateBuffers(j_compress_ptr cinfo) {
       m->h_factor[0] == 1 && m->v_factor[0] == 1 &&
       m->h_factor[1] == 2 && m->v_factor[1] == 2 &&
       m->h_factor[2] == 2 && m->v_factor[2] == 2;
+  const bool sharpyuv_direct_rgb =
+      active_sharpyuv && cinfo->in_color_space == JCS_RGB &&
+      cinfo->smoothing_factor == 0 && cinfo->input_components == 3 &&
+      cinfo->num_components == 3;
   if (!cinfo->raw_data_in) {
     int num_all_components =
         std::max(cinfo->input_components, cinfo->num_components);
     for (int c = 0; c < num_all_components; ++c) {
+      // On sharpyuv_direct_rgb, input_rgb[0..2] holds RGB and only
+      // input_buffer[0] (Y) is needed for AQ lookahead; chroma planes 1..2 are
+      // never written or read.
+      if (sharpyuv_direct_rgb && c > 0) continue;
       m->input_buffer[c].Allocate(cinfo, ysize_full, xsize_full);
     }
     if (active_sharpyuv && cinfo->in_color_space == JCS_RGB) {
       for (int c = 0; c < 3; ++c) {
-        m->input_rgb[c].Allocate(cinfo, ysize_full, xsize_full);
+        m->input_rgb[c].Allocate(cinfo, 2 * iMCU_height, xsize_full);
       }
     }
   }
@@ -464,7 +482,8 @@ void AllocateBuffers(j_compress_ptr cinfo) {
     m->raw_data[c] = m->smooth_input[c];
     if (!cinfo->raw_data_in && (m->h_factor[c] > 1 || m->v_factor[c] > 1)) {
       m->raw_data[c] = Allocate<RowBuffer<float>>(cinfo, 1, JPOOL_IMAGE);
-      m->raw_data[c]->Allocate(cinfo, ysize, xsize);
+      // Downsampled chroma only needs one iMCU row at a time.
+      m->raw_data[c]->Allocate(cinfo, comp->v_samp_factor * DCTSIZE, xsize);
     }
     m->quant_mul[c] = Allocate<float>(cinfo, DCTSIZE2, JPOOL_IMAGE_ALIGNED);
   }
@@ -1363,12 +1382,12 @@ void jpegli_finish_compress(j_compress_ptr cinfo) {
   const bool bitstream_done =
       tokens_done && !FROM_JPEGLI_BOOL(cinfo->optimize_coding);
 
-  if (!tokens_done) {
-    jpegli::TokenizeJpeg(cinfo);
-  }
-
   if (cinfo->optimize_coding || cinfo->progressive_mode) {
-    jpegli::OptimizeHuffmanCodes(cinfo);
+    if (tokens_done) {
+      jpegli::OptimizeHuffmanCodes(cinfo);
+    } else {
+      jpegli::OptimizeHuffmanCodesDirect(cinfo);
+    }
     jpegli::InitEntropyCoder(cinfo);
   }
 
@@ -1376,7 +1395,11 @@ void jpegli_finish_compress(j_compress_ptr cinfo) {
     jpegli::WriteFrameHeader(cinfo);
     for (int i = 0; i < cinfo->num_scans; ++i) {
       jpegli::WriteScanHeader(cinfo, i);
-      jpegli::WriteScanData(cinfo, i);
+      if (tokens_done) {
+        jpegli::WriteScanData(cinfo, i);
+      } else {
+        jpegli::WriteScanDataDirect(cinfo, i);
+      }
     }
   } else {
     JumpToByteBoundary(&m->bw);
