@@ -714,14 +714,19 @@ JPEGLI_INLINE int16_t ComputeCoefficientBlockTrellisZigZag16(
     const float* JPEGLI_RESTRICT pixels, size_t stride,
     const float* JPEGLI_RESTRICT qmc, int16_t last_dc_coeff,
     const float* zero_bias_offset, const float* zero_bias_mul,
-    const float* JPEGLI_RESTRICT lam_ac_bits, float lam,
+    const float* JPEGLI_RESTRICT lam_ac_bits,
+    const float* JPEGLI_RESTRICT lam_ac_min_rcost,
+    const float* JPEGLI_RESTRICT lam_ac_max_drop,
     float* JPEGLI_RESTRICT tmp, int16_t* JPEGLI_RESTRICT cblock,
     float* out_dc_float) {
   HWY_ALIGN float qval_nat[DCTSIZE2];
+  HWY_ALIGN int32_t qround_nat[DCTSIZE2];
   float dc0;
+  uint64_t nz_mask = ~uint64_t{0};
 #if HWY_CAP_GE256
   (void)tmp;
   const HWY_CAPPED(float, 8) d8;
+  const HWY_CAPPED(int32_t, 8) di8;
   auto v0 = LoadU(d8, pixels + 0 * stride);
   auto v1 = LoadU(d8, pixels + 1 * stride);
   auto v2 = LoadU(d8, pixels + 2 * stride);
@@ -752,21 +757,35 @@ JPEGLI_INLINE int16_t ComputeCoefficientBlockTrellisZigZag16(
   v5 = Mul(v5, Load(d8, qmc + 40));
   v6 = Mul(v6, Load(d8, qmc + 48));
   v7 = Mul(v7, Load(d8, qmc + 56));
-  Store(v0, d8, qval_nat + 0);
-  Store(v1, d8, qval_nat + 8);
-  Store(v2, d8, qval_nat + 16);
-  Store(v3, d8, qval_nat + 24);
-  Store(v4, d8, qval_nat + 32);
-  Store(v5, d8, qval_nat + 40);
-  Store(v6, d8, qval_nat + 48);
-  Store(v7, d8, qval_nat + 56);
+  const auto vr0 = Round(v0);
+  const auto vr1 = Round(v1);
+  const auto vr2 = Round(v2);
+  const auto vr3 = Round(v3);
+  const auto vr4 = Round(v4);
+  const auto vr5 = Round(v5);
+  const auto vr6 = Round(v6);
+  const auto vr7 = Round(v7);
+  const auto fzero = Zero(d8);
+  nz_mask = (static_cast<uint64_t>(BitsFromMask(d8, Ne(vr0, fzero))) << 0) |
+            (static_cast<uint64_t>(BitsFromMask(d8, Ne(vr1, fzero))) << 8) |
+            (static_cast<uint64_t>(BitsFromMask(d8, Ne(vr2, fzero))) << 16) |
+            (static_cast<uint64_t>(BitsFromMask(d8, Ne(vr3, fzero))) << 24) |
+            (static_cast<uint64_t>(BitsFromMask(d8, Ne(vr4, fzero))) << 32) |
+            (static_cast<uint64_t>(BitsFromMask(d8, Ne(vr5, fzero))) << 40) |
+            (static_cast<uint64_t>(BitsFromMask(d8, Ne(vr6, fzero))) << 48) |
+            (static_cast<uint64_t>(BitsFromMask(d8, Ne(vr7, fzero))) << 56);
 #else
   float* JPEGLI_RESTRICT dct = tmp;
   float* JPEGLI_RESTRICT scratch_space = tmp + DCTSIZE2;
   TransformFromPixels(pixels, stride, dct, scratch_space);
   dc0 = dct[0];
+  nz_mask = 0;
   for (int k = 0; k < DCTSIZE2; ++k) {
-    qval_nat[k] = dct[k] * qmc[k];
+    const float qv = dct[k] * qmc[k];
+    qval_nat[k] = qv;
+    const int32_t qr = static_cast<int32_t>(std::lrintf(qv));
+    qround_nat[k] = qr;
+    if (qr != 0) nz_mask |= (uint64_t{1} << k);
   }
 #endif
   static constexpr float kDCBias = 128.0f;
@@ -778,20 +797,48 @@ JPEGLI_INLINE int16_t ComputeCoefficientBlockTrellisZigZag16(
   if (std::abs(dc - last_dc_coeff) < dc_threshold) {
     dc_val = last_dc_coeff;
   } else {
-    dc_val = static_cast<int16_t>(std::round(dc));
+    dc_val = static_cast<int16_t>(std::lrintf(dc));
   }
 
   memset(cblock, 0, DCTSIZE2 * sizeof(int16_t));
   cblock[0] = dc_val;
 
+  if ((nz_mask & ~uint64_t{1}) == 0) {
+    return dc_val;
+  }
+
+#if HWY_CAP_GE256
+  Store(v0, d8, qval_nat + 0);
+  Store(v1, d8, qval_nat + 8);
+  Store(v2, d8, qval_nat + 16);
+  Store(v3, d8, qval_nat + 24);
+  Store(v4, d8, qval_nat + 32);
+  Store(v5, d8, qval_nat + 40);
+  Store(v6, d8, qval_nat + 48);
+  Store(v7, d8, qval_nat + 56);
+  Store(ConvertTo(di8, vr0), di8, qround_nat + 0);
+  Store(ConvertTo(di8, vr1), di8, qround_nat + 8);
+  Store(ConvertTo(di8, vr2), di8, qround_nat + 16);
+  Store(ConvertTo(di8, vr3), di8, qround_nat + 24);
+  Store(ConvertTo(di8, vr4), di8, qround_nat + 32);
+  Store(ConvertTo(di8, vr5), di8, qround_nat + 40);
+  Store(ConvertTo(di8, vr6), di8, qround_nat + 48);
+  Store(ConvertTo(di8, vr7), di8, qround_nat + 56);
+#endif
+
   int nz_pos[64];
   float nz_x[64];
+  int16_t nz_qr[64];
   int m = 0;
   for (int k = 1; k < DCTSIZE2; ++k) {
-    const float x = qval_nat[kJPEGNaturalOrder[k]];
-    if (std::abs(x) >= 0.5f) {
+    const int nat = kJPEGNaturalOrder[k];
+    int q_r = qround_nat[nat];
+    if (q_r != 0) {
+      if (q_r > 32767) q_r = 32767;
+      if (q_r < -32767) q_r = -32767;
       nz_pos[m] = k;
-      nz_x[m] = x;
+      nz_x[m] = qval_nat[nat];
+      nz_qr[m] = static_cast<int16_t>(q_r);
       ++m;
     }
   }
@@ -801,7 +848,6 @@ JPEGLI_INLINE int16_t ComputeCoefficientBlockTrellisZigZag16(
 
   const float eob_cost_val = lam_ac_bits[0];
   const float zrl_cost_val = lam_ac_bits[0xf0];
-  const float max_cand_saving = lam * 16.0f;
 
   float zero_dist_prefix[64];
   float zsum = 0.0f;
@@ -811,15 +857,15 @@ JPEGLI_INLINE int16_t ComputeCoefficientBlockTrellisZigZag16(
   }
 
   float dp_adj[64];
+  float min_dp_adj_before[65];
+  min_dp_adj_before[0] = 0.0f;  // dp_adj[-1] == 0.0f
   int8_t dp_prev[64];
   int16_t dp_val[64];
 
   for (int i = 0; i < m; ++i) {
     const int k = nz_pos[i];
     const float x = nz_x[i];
-    int q_r = static_cast<int>(std::round(x));
-    if (q_r > 32767) q_r = 32767;
-    if (q_r < -32767) q_r = -32767;
+    const int q_r = nz_qr[i];
     const int aq = q_r < 0 ? -q_r : q_r;
     const int nbits1 =
         std::min(15, static_cast<int>(FloorLog2Nonzero<uint32_t>(aq) + 1));
@@ -837,7 +883,7 @@ JPEGLI_INLINE int16_t ComputeCoefficientBlockTrellisZigZag16(
       const int c2 = q_r < 0 ? -aq2 : aq2;
       const float err1 = x - static_cast<float>(c2);
       const float d1 = err1 * err1;
-      if (d1 - cand_d[0] < max_cand_saving) {
+      if (d1 - cand_d[0] < lam_ac_max_drop[nbits1]) {
         cands[1] = c2;
         cand_nbits[1] = nbits1 - 1;
         cand_d[1] = d1;
@@ -853,22 +899,16 @@ JPEGLI_INLINE int16_t ComputeCoefficientBlockTrellisZigZag16(
     for (int ci = 0; ci < ncands; ++ci) {
       const int nb = cand_nbits[ci];
       const float base_d = zp_prev + cand_d[ci];
-      // Predecessor p = -1 (first nonzero AC coeff in block).
-      {
-        const int run = k - 1;
-        const float rcost =
-            (run >> 4) * zrl_cost_val + lam_ac_bits[((run & 15) << 4) | nb];
-        const float cost = base_d + rcost;
-        if (cost < best_cost) {
-          best_cost = cost;
-          best_p = -1;
-          best_c = cands[ci];
-        }
-      }
-      const float best_thresh = best_cost - base_d;
-      float inner_best = best_thresh;
+      const float min_rcost = lam_ac_min_rcost[nb];
+      float inner_best = best_cost - base_d;
       int inner_p = -2;
-      for (int p = 0; p < i; ++p) {
+      // Exact backward early-out: min_dp_adj_before[p + 1] <= dp_adj[q] for all
+      // q in {-1, 0, ..., p}, and rcost >= min_rcost.
+      int p = i - 1;
+      for (; p >= 0; --p) {
+        if (min_dp_adj_before[p + 1] + min_rcost >= inner_best) {
+          break;
+        }
         const int run = k - nz_pos[p] - 1;
         const float rcost =
             (run >= 16 ? (run >> 4) * zrl_cost_val : 0.0f) +
@@ -879,13 +919,27 @@ JPEGLI_INLINE int16_t ComputeCoefficientBlockTrellisZigZag16(
           inner_p = p;
         }
       }
+      // Check p = -1 (first nonzero AC coeff) only if not already pruned.
+      if (p < 0 && min_rcost < inner_best) {
+        const int run = k - 1;
+        const float rcost =
+            (run >= 16 ? (run >> 4) * zrl_cost_val : 0.0f) +
+            lam_ac_bits[((run & 15) << 4) | nb];
+        if (rcost < inner_best) {
+          inner_best = rcost;
+          inner_p = -1;
+        }
+      }
       if (inner_p != -2) {
         best_cost = base_d + inner_best;
         best_p = inner_p;
         best_c = cands[ci];
       }
     }
-    dp_adj[i] = best_cost - zero_dist_prefix[i];
+    const float cur_adj = best_cost - zero_dist_prefix[i];
+    dp_adj[i] = cur_adj;
+    min_dp_adj_before[i + 1] =
+        cur_adj < min_dp_adj_before[i] ? cur_adj : min_dp_adj_before[i];
     dp_prev[i] = static_cast<int8_t>(best_p);
     dp_val[i] = static_cast<int16_t>(best_c);
   }

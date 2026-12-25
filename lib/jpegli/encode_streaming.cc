@@ -166,6 +166,8 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
   const size_t qf_stride = m->quant_field.stride();
   static constexpr float kTrellisLambda = 0.05f;
   static float lam_ac_bits[2][256];
+  static float lam_ac_min_rcost[2][16];
+  static float lam_ac_max_drop[2][16];
   static float lam_dc_bits[2][16];
   static const bool lam_tables_init = []() {
     for (int t = 0; t < 2; ++t) {
@@ -174,6 +176,18 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
       }
       for (int nb = 0; nb < 16; ++nb) {
         lam_dc_bits[t][nb] = kTrellisLambda * kTrellisDCBits[t][nb];
+        float min_r = 1e30f;
+        float max_d = 0.0f;
+        for (int r = 0; r < 16; ++r) {
+          const float cur = lam_ac_bits[t][(r << 4) | nb];
+          if (cur < min_r) min_r = cur;
+          if (nb >= 2) {
+            const float diff = cur - lam_ac_bits[t][(r << 4) | (nb - 1)];
+            if (diff > max_d) max_d = diff;
+          }
+        }
+        lam_ac_min_rcost[t][nb] = min_r;
+        lam_ac_max_drop[t][nb] = max_d;
       }
     }
     return true;
@@ -226,8 +240,9 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
               float dc_f = 0.0f;
               last_dc_coeff[c] = ComputeCoefficientBlockTrellisZigZag16(
                   pixels, stride, qmc, last_dc_coeff[c], zero_bias_offset,
-                  zero_bias_mul, lam_ac_bits[ac_tbl], kTrellisLambda,
-                  m->dct_buffer, cblock, do_dc_trellis ? &dc_f : nullptr);
+                  zero_bias_mul, lam_ac_bits[ac_tbl], lam_ac_min_rcost[ac_tbl],
+                  lam_ac_max_drop[ac_tbl], m->dct_buffer, cblock,
+                  do_dc_trellis ? &dc_f : nullptr);
               if (do_dc_trellis) {
                 m->dc_trellis_floats[c][iy * comp->width_in_blocks + bx] = dc_f;
               }
@@ -244,8 +259,8 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
               const int ac_tbl = (c == 0 || (m->xyb_mode && c == 1)) ? 0 : 1;
               new_dc = ComputeCoefficientBlockTrellisZigZag16(
                   pixels, stride, qmc, last_dc_coeff[c], zero_bias_offset,
-                  zero_bias_mul, lam_ac_bits[ac_tbl], kTrellisLambda,
-                  m->dct_buffer, zz_block, nullptr);
+                  zero_bias_mul, lam_ac_bits[ac_tbl], lam_ac_min_rcost[ac_tbl],
+                  lam_ac_max_drop[ac_tbl], m->dct_buffer, zz_block, nullptr);
             } else {
               new_dc = ComputeCoefficientBlockZigZag16(
                   pixels, stride, qmc, last_dc_coeff[c], aq_strength,

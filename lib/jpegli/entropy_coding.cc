@@ -2016,7 +2016,7 @@ void OptimizeProgressiveScanScript(j_compress_ptr cinfo) {
     }
   }
 
-  // Per-component optimal AC scan decomposition.
+  // Per-component optimal AC scan decomposition via fast coordinate search.
   std::vector<OptScan> all_ac_scans;
   const int splits[4] = {2, 5, 8, 14};
   for (int c = 0; c < cinfo->num_components; ++c) {
@@ -2029,90 +2029,128 @@ void OptimizeProgressiveScanScript(j_compress_ptr cinfo) {
                             65535u);
     }
     const JDIMENSION row_step =
-        (ri == 0 && comp->height_in_blocks >= 48) ? 4 : 1;
+        (ri == 0 && comp->height_in_blocks >= 32)
+            ? std::max<JDIMENSION>(4, comp->height_in_blocks / 24)
+            : 1;
 
-    // Helper: best Al in {0, 1, 2[, 3]} for band [s..63].
-    auto best_tail = [&](int s, double* out_cost, int* out_al) {
-      double c0 = EstimateACScanBits(cinfo, c, s, 63, 0, 0, ri, row_step);
-      double ref10 = EstimateACScanBits(cinfo, c, s, 63, 1, 0, ri, row_step);
-      double c1 = EstimateACScanBits(cinfo, c, s, 63, 0, 1, ri, row_step) + ref10;
-      double best_c = c0;
-      int best_al = 0;
-      if (c1 < best_c) {
-        best_c = c1;
-        best_al = 1;
+    // Stage 1: probe 1-band [1..63] at Al=0 vs Al=1 to pick probe Al.
+    const double c0_1 = EstimateACScanBits(cinfo, c, 1, 63, 0, 0, ri, row_step);
+    const double ref10_1 =
+        EstimateACScanBits(cinfo, c, 1, 63, 1, 0, ri, row_step);
+    const double c1_1 =
+        EstimateACScanBits(cinfo, c, 1, 63, 0, 1, ri, row_step) + ref10_1;
+    const int probe_al = (c1_1 < c0_1) ? 1 : 0;
+
+    // Compare 1-band vs 2-band splits S in {2, 5, 8, 14} at probe_al.
+    int best_si = -1;  // -1 means 1-band [1..63]
+    double best_probe_cost = probe_al == 1 ? c1_1 : c0_1;
+    double lo_cost[4] = {};
+    double hi_probe_cost[4] = {};
+    double hi_ref10[4] = {};
+    for (int si = 0; si < 4; ++si) {
+      const int S = splits[si];
+      lo_cost[si] = EstimateACScanBits(cinfo, c, 1, S, 0, 0, ri, row_step);
+      if (probe_al == 0) {
+        hi_probe_cost[si] =
+            EstimateACScanBits(cinfo, c, S + 1, 63, 0, 0, ri, row_step);
+      } else {
+        hi_ref10[si] =
+            EstimateACScanBits(cinfo, c, S + 1, 63, 1, 0, ri, row_step);
+        hi_probe_cost[si] =
+            EstimateACScanBits(cinfo, c, S + 1, 63, 0, 1, ri, row_step) +
+            hi_ref10[si];
       }
-      double ref21 = EstimateACScanBits(cinfo, c, s, 63, 2, 1, ri, row_step);
-      double c2 = EstimateACScanBits(cinfo, c, s, 63, 0, 2, ri, row_step) +
-                  ref21 + ref10;
-      if (c2 < best_c) {
-        best_c = c2;
-        best_al = 2;
-        double ref32 = EstimateACScanBits(cinfo, c, s, 63, 3, 2, ri, row_step);
-        double c3 = EstimateACScanBits(cinfo, c, s, 63, 0, 3, ri, row_step) +
-                    ref32 + ref21 + ref10;
-        if (c3 < best_c) {
-          best_c = c3;
-          best_al = 3;
+      const double total = lo_cost[si] + hi_probe_cost[si];
+      if (total < best_probe_cost) {
+        best_probe_cost = total;
+        best_si = si;
+      }
+    }
+
+    // Stage 2: refine Al in {0, 1, 2[, 3]} on the winning tail [s_tail..63].
+    const int s_tail = best_si < 0 ? 1 : splits[best_si] + 1;
+    double best_tail_cost;
+    int best_al;
+    double ref10_tail;
+    if (probe_al == 1) {
+      ref10_tail = best_si < 0 ? ref10_1 : hi_ref10[best_si];
+      const double c1 = best_si < 0 ? c1_1 : hi_probe_cost[best_si];
+      const double c0 =
+          best_si < 0
+              ? c0_1
+              : EstimateACScanBits(cinfo, c, s_tail, 63, 0, 0, ri, row_step);
+      best_tail_cost = c0;
+      best_al = 0;
+      if (c1 < best_tail_cost) {
+        best_tail_cost = c1;
+        best_al = 1;
+        const double ref21 =
+            EstimateACScanBits(cinfo, c, s_tail, 63, 2, 1, ri, row_step);
+        const double c2 =
+            EstimateACScanBits(cinfo, c, s_tail, 63, 0, 2, ri, row_step) +
+            ref21 + ref10_tail;
+        if (c2 < best_tail_cost) {
+          best_tail_cost = c2;
+          best_al = 2;
+          const double ref32 =
+              EstimateACScanBits(cinfo, c, s_tail, 63, 3, 2, ri, row_step);
+          const double c3 =
+              EstimateACScanBits(cinfo, c, s_tail, 63, 0, 3, ri, row_step) +
+              ref32 + ref21 + ref10_tail;
+          if (c3 < best_tail_cost) {
+            best_tail_cost = c3;
+            best_al = 3;
+          }
         }
       }
-      *out_cost = best_c;
-      *out_al = best_al;
-    };
+    } else {
+      const double c0 = best_si < 0 ? c0_1 : hi_probe_cost[best_si];
+      best_tail_cost = c0;
+      best_al = 0;
+      if (best_si >= 0) {
+        ref10_tail =
+            EstimateACScanBits(cinfo, c, s_tail, 63, 1, 0, ri, row_step);
+        const double c1 =
+            EstimateACScanBits(cinfo, c, s_tail, 63, 0, 1, ri, row_step) +
+            ref10_tail;
+        if (c1 < best_tail_cost) {
+          best_tail_cost = c1;
+          best_al = 1;
+        }
+      }
+    }
 
-    double best_total = 0.0;
+    double best_total =
+        (best_si < 0 ? 0.0 : lo_cost[best_si]) + best_tail_cost;
     std::vector<OptScan> best_plan;
-
-    // 1-band: [1..63]
-    {
-      double tc;
-      int al;
-      best_tail(1, &tc, &al);
-      best_total = tc;
-      best_plan.clear();
-      best_plan.push_back({c, 1, 63, 0, al});
-      for (int a = al; a > 0; --a) {
+    if (best_si < 0) {
+      best_plan.push_back({c, 1, 63, 0, best_al});
+      for (int a = best_al; a > 0; --a) {
         best_plan.push_back({c, 1, 63, a, a - 1});
       }
-    }
-
-    // 2-band: [1..S] (Al=0) + [S+1..63] (best Al)
-    double lo_cost[4] = {};
-    double hi_cost[4] = {};
-    int hi_al[4] = {};
-    for (int si = 0; si < 4; ++si) {
-      int S = splits[si];
-      lo_cost[si] = EstimateACScanBits(cinfo, c, 1, S, 0, 0, ri, row_step);
-      best_tail(S + 1, &hi_cost[si], &hi_al[si]);
-      double total = lo_cost[si] + hi_cost[si];
-      if (total < best_total) {
-        best_total = total;
-        best_plan.clear();
-        best_plan.push_back({c, 1, S, 0, 0});
-        best_plan.push_back({c, S + 1, 63, 0, hi_al[si]});
-        for (int a = hi_al[si]; a > 0; --a) {
-          best_plan.push_back({c, S + 1, 63, a, a - 1});
-        }
+    } else {
+      const int S = splits[best_si];
+      best_plan.push_back({c, 1, S, 0, 0});
+      best_plan.push_back({c, S + 1, 63, 0, best_al});
+      for (int a = best_al; a > 0; --a) {
+        best_plan.push_back({c, S + 1, 63, a, a - 1});
       }
     }
 
-    // 3-band: [1..2] + [3..8] + [9..63], and [1..5] + [6..14] + [15..63]
-    const int mid_pairs[2][2] = {{0, 2}, {1, 3}};
-    for (int mp = 0; mp < 2; ++mp) {
-      int i_lo = mid_pairs[mp][0];
-      int i_hi = mid_pairs[mp][1];
-      int s1 = splits[i_lo];
-      int s2 = splits[i_hi];
-      double mid_c =
+    // Stage 3: check 1 targeted 3-band split if best_si is S=8 or S=14.
+    if (best_si == 2 || best_si == 3) {
+      const int i_lo = best_si - 2;  // 0 (S=2) for S=8; 1 (S=5) for S=14
+      const int s1 = splits[i_lo];
+      const int s2 = splits[best_si];
+      const double mid_c =
           EstimateACScanBits(cinfo, c, s1 + 1, s2, 0, 0, ri, row_step);
-      double total = lo_cost[i_lo] + mid_c + hi_cost[i_hi];
+      const double total = lo_cost[i_lo] + mid_c + best_tail_cost;
       if (total < best_total) {
-        best_total = total;
         best_plan.clear();
         best_plan.push_back({c, 1, s1, 0, 0});
         best_plan.push_back({c, s1 + 1, s2, 0, 0});
-        best_plan.push_back({c, s2 + 1, 63, 0, hi_al[i_hi]});
-        for (int a = hi_al[i_hi]; a > 0; --a) {
+        best_plan.push_back({c, s2 + 1, 63, 0, best_al});
+        for (int a = best_al; a > 0; --a) {
           best_plan.push_back({c, s2 + 1, 63, a, a - 1});
         }
       }
