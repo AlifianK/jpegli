@@ -549,7 +549,8 @@ std::vector<TestConfig> GenerateTests() {
     TestConfig config;
     config.jparams.xyb_mode = true;
     config.jparams.progressive_mode = 2;
-    config.max_bpp = 1.5;
+    // XYB defaults to 4:4:4 (PR #136) instead of blue-subsampled 4:2:0.
+    config.max_bpp = 1.85;
     config.max_dist = 3.5;
     all_tests.push_back(config);
   }
@@ -724,7 +725,7 @@ std::vector<TestConfig> GenerateTests() {
         table.Generate();
         config.jparams.quant_tables.push_back(table);
       }
-      config.max_bpp = 2.0;
+      config.max_bpp = xyb ? 2.6 : 2.0;
       config.max_dist = 3.85;
       all_tests.push_back(config);
     }
@@ -759,7 +760,7 @@ std::vector<TestConfig> GenerateTests() {
       table.Generate();
       config.jparams.quant_tables.push_back(table);
     }
-    config.max_bpp = 1.5;
+    config.max_bpp = xyb ? 1.75 : 1.5;
     config.max_dist = 3.75;
     all_tests.push_back(config);
   }
