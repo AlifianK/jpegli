@@ -410,24 +410,34 @@ void ProcessAPP(j_decompress_ptr cinfo, const uint8_t* data, size_t len) {
       payload += sizeof(kIccProfileTag);
       payload_size -= sizeof(kIccProfileTag);
       if (payload_size < 2) {
-        JPEGLI_ERROR("ICC chunk is too small.");
+        JPEGLI_WARN("ICC chunk is too small.");
+        m->icc_profile_.clear();
+        return;
       }
       uint8_t index = payload[0];
       uint8_t total = payload[1];
       ++m->icc_index_;
       if (m->icc_index_ != index) {
-        JPEGLI_ERROR("Invalid ICC chunk order.");
+        JPEGLI_WARN("Invalid ICC chunk order.");
+        m->icc_profile_.clear();
+        return;
       }
       if (total == 0) {
-        JPEGLI_ERROR("Invalid ICC chunk total.");
+        JPEGLI_WARN("Invalid ICC chunk total.");
+        m->icc_profile_.clear();
+        return;
       }
       if (m->icc_total_ == 0) {
         m->icc_total_ = total;
       } else if (m->icc_total_ != total) {
-        JPEGLI_ERROR("Invalid ICC chunk total.");
+        JPEGLI_WARN("Invalid ICC chunk total.");
+        m->icc_profile_.clear();
+        return;
       }
       if (m->icc_index_ > m->icc_total_) {
-        JPEGLI_ERROR("Invalid ICC chunk index.");
+        JPEGLI_WARN("Invalid ICC chunk index.");
+        m->icc_profile_.clear();
+        return;
       }
       m->icc_profile_.insert(m->icc_profile_.end(), payload + 2,
                              payload + payload_size);
@@ -456,17 +466,23 @@ void SaveMarker(j_decompress_ptr cinfo, const uint8_t* data, size_t len) {
   const uint8_t* payload = data + 2;
   size_t payload_size = len - 2;
 
-  // Insert new saved marker to the head of the list.
-  jpeg_saved_marker_ptr next = cinfo->marker_list;
-  cinfo->marker_list =
+  // Append new saved marker to the tail of the list, so that the list is in
+  // the order the markers appear in the file, as with libjpeg.
+  jpeg_saved_marker_ptr saved =
       jpegli::Allocate<jpeg_marker_struct>(cinfo, 1, JPOOL_IMAGE);
-  cinfo->marker_list->next = next;
-  cinfo->marker_list->marker = marker;
-  cinfo->marker_list->original_length = payload_size;
-  cinfo->marker_list->data_length = payload_size;
-  cinfo->marker_list->data =
-      jpegli::Allocate<uint8_t>(cinfo, payload_size, JPOOL_IMAGE);
-  memcpy(cinfo->marker_list->data, payload, payload_size);
+  saved->next = nullptr;
+  saved->marker = marker;
+  saved->original_length = payload_size;
+  saved->data_length = payload_size;
+  saved->data = jpegli::Allocate<uint8_t>(cinfo, payload_size, JPOOL_IMAGE);
+  memcpy(saved->data, payload, payload_size);
+  jpeg_decomp_master* m = cinfo->master;
+  if (m->marker_list_end_ == nullptr) {
+    cinfo->marker_list = saved;
+  } else {
+    m->marker_list_end_->next = saved;
+  }
+  m->marker_list_end_ = saved;
 }
 
 uint8_t ProcessNextMarker(j_decompress_ptr cinfo, const uint8_t* const data,
